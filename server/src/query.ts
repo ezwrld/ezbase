@@ -314,18 +314,17 @@ export type AggregateRequest = {
 }
 
 /** A JSON number as numeric; anything else (strings, null, missing) is ignored by the aggregate. */
-function numeric(field: string): string {
-  const path = jsonPath(field)
+function numeric(path: string): string {
   return `CASE WHEN jsonb_typeof(${path}) = 'number' THEN (${path})::numeric END`
 }
 
-/** The per-row value an aggregate reads, or null for count(*). */
-function aggregateInput([fn, field]: [AggregateFn, string?]): string | null {
+/** The per-row value an aggregate reads, or null for count(*). `path` maps a field to its SQL. */
+function aggregateInput([fn, field]: [AggregateFn, string?], path: (field: string) => string): string | null {
   if (!AGGREGATE_FNS.includes(fn)) throw new Error(`Unsupported aggregate: ${fn}`)
   if (fn === 'count' && field === undefined) return null
   if (typeof field !== 'string') throw new Error(`${fn} requires a field`)
-  const path = sanitizeField(field)
-  return fn === 'count' || fn === 'countDistinct' ? jsonPath(path) : numeric(path)
+  const value = path(sanitizeField(field))
+  return fn === 'count' || fn === 'countDistinct' ? value : numeric(value)
 }
 
 function aggregateExpr(fn: AggregateFn, input: string | null): string {
@@ -369,13 +368,20 @@ export function buildAggregateSql(
 ): { query: string; params: unknown[]; cap: number | null } {
   const params: unknown[] = []
   const groupBy = req.groupBy ?? []
+  // Each top-level field is read from the document once; a TOASTed document is decompressed per read.
+  const tops: string[] = []
+  const path = (field: string) => {
+    const [top, ...rest] = field.split('.')
+    if (!tops.includes(top)) tops.push(top)
+    return `"field:${tops.indexOf(top)}"${rest.map((part) => `->'${part}'`).join('')}`
+  }
   const outputs = Object.entries(req.select).map(([name, spec], i) => {
-    const input = aggregateInput(spec)
+    const input = aggregateInput(spec, path)
     return { name, input: input && `${input} AS "input:${i}"`, expr: aggregateExpr(spec[0], input && `"input:${i}"`) }
   })
 
-  const inner = [
-    ...groupBy.map((field, i) => `${jsonPath(field)} AS "group:${i}"`),
+  const values = [
+    ...groupBy.map((field, i) => `${path(sanitizeField(field))} AS "group:${i}"`),
     ...outputs.flatMap(({ input }) => input ? [input] : []),
   ]
   const columns = [
@@ -384,9 +390,11 @@ export function buildAggregateSql(
   ]
 
   const predicates = wherePredicates(req.where ?? [], docFilters, params, { database, subqueries })
-  // OFFSET 0 keeps Postgres from flattening the subquery, so grouping sorts or hashes these values, not whole documents.
-  const rows = `SELECT ${inner.length ? inner.join(', ') : 'true'} FROM ${qualifiedTableName(database, collection)} WHERE ${predicates.length ? predicates.join(' AND ') : 'true'} OFFSET 0`
-  let query = `SELECT ${columns.join(', ')} FROM (${rows}) AS docs`
+  const fields = tops.map((top, i) => `${jsonPath(top)} AS "field:${i}"`)
+  // OFFSET 0 keeps Postgres from flattening each subquery, so documents are read once and grouping sorts or hashes small values.
+  const docs = `SELECT ${fields.length ? fields.join(', ') : 'true'} FROM ${qualifiedTableName(database, collection)} WHERE ${predicates.length ? predicates.join(' AND ') : 'true'} OFFSET 0`
+  const rows = `SELECT ${values.length ? values.join(', ') : 'true'} FROM (${docs}) AS docs OFFSET 0`
+  let query = `SELECT ${columns.join(', ')} FROM (${rows}) AS vals`
   if (groupBy.length) query += ` GROUP BY ${groupBy.map((_, i) => i + 1).join(', ')}`
 
   const having = parseWhere(req.having ?? []).map(([name, op, value]) => {

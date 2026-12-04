@@ -13,6 +13,23 @@ Pin a release tag (`ghcr.io/ezwrld/ezbase:1.17`) to control when you take upgrad
 
 ---
 
+## v1.24 — 2026-12-04
+
+Aggregates read each top-level field of a document once.
+
+### Fixed
+- **Wide aggregates no longer re-read the document per output.** Every `data->'stats'->'x'` in an aggregate detoasted and decompressed the whole document again, so cost grew with the number of outputs. Aura's 107-output football season aggregate over 155k rows took 8.4–16.6 s in production, against the 15 s aggregate timeout. Aggregates now project each top-level field once in an innermost subquery and compute outputs from it: 3.4 s on the same rows, identical results.
+
+### Upgrade considerations
+None.
+
+### Agent prompt
+```
+Update this project to ezbase 1.24 (image ghcr.io/ezwrld/ezbase:1.24). GET {ezbase}/api/health must report "1.24". SDK unchanged. Nothing to change in the app.
+```
+
+---
+
 ## v1.23 — 2026-12-04
 
 An aggregate can return up to 128 outputs (was 32).
