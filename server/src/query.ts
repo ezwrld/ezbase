@@ -300,7 +300,7 @@ export function prepareQuery(
 const AGGREGATE_FNS = ['count', 'countDistinct', 'sum', 'avg', 'min', 'max'] as const
 type AggregateFn = typeof AGGREGATE_FNS[number]
 const MAX_GROUP_BY = 8
-const MAX_OUTPUTS = 32
+const MAX_OUTPUTS = 128
 
 export type AggregateRequest = {
   where?: WhereClause[]
