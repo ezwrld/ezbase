@@ -319,16 +319,19 @@ function numeric(field: string): string {
   return `CASE WHEN jsonb_typeof(${path}) = 'number' THEN (${path})::numeric END`
 }
 
-function aggregateExpr([fn, field]: [AggregateFn, string?]): string {
+/** The per-row value an aggregate reads, or null for count(*). */
+function aggregateInput([fn, field]: [AggregateFn, string?]): string | null {
   if (!AGGREGATE_FNS.includes(fn)) throw new Error(`Unsupported aggregate: ${fn}`)
-  if (fn === 'count') {
-    if (field === undefined) return 'count(*)::int'
-    return `count(${jsonPath(sanitizeField(field))})::int`
-  }
+  if (fn === 'count' && field === undefined) return null
   if (typeof field !== 'string') throw new Error(`${fn} requires a field`)
   const path = sanitizeField(field)
-  if (fn === 'countDistinct') return `count(DISTINCT ${jsonPath(path)})::int`
-  return `${fn}(${numeric(path)})::float8`
+  return fn === 'count' || fn === 'countDistinct' ? jsonPath(path) : numeric(path)
+}
+
+function aggregateExpr(fn: AggregateFn, input: string | null): string {
+  if (fn === 'count') return input ? `count(${input})::int` : 'count(*)::int'
+  if (fn === 'countDistinct') return `count(DISTINCT ${input})::int`
+  return `${fn}(${input})::float8`
 }
 
 export function parseAggregate(body: unknown): AggregateRequest {
@@ -366,15 +369,24 @@ export function buildAggregateSql(
 ): { query: string; params: unknown[]; cap: number | null } {
   const params: unknown[] = []
   const groupBy = req.groupBy ?? []
-  const outputs = Object.entries(req.select).map(([name, spec]) => ({ name, expr: aggregateExpr(spec) }))
+  const outputs = Object.entries(req.select).map(([name, spec], i) => {
+    const input = aggregateInput(spec)
+    return { name, input: input && `${input} AS "input:${i}"`, expr: aggregateExpr(spec[0], input && `"input:${i}"`) }
+  })
 
-  const columns = [
+  const inner = [
     ...groupBy.map((field, i) => `${jsonPath(field)} AS "group:${i}"`),
+    ...outputs.flatMap(({ input }) => input ? [input] : []),
+  ]
+  const columns = [
+    ...groupBy.map((_, i) => `"group:${i}"`),
     ...outputs.map(({ name, expr }) => `${expr} AS "${name}"`),
   ]
 
   const predicates = wherePredicates(req.where ?? [], docFilters, params, { database, subqueries })
-  let query = `SELECT ${columns.join(', ')} FROM ${qualifiedTableName(database, collection)} WHERE ${predicates.length ? predicates.join(' AND ') : 'true'}`
+  // OFFSET 0 keeps Postgres from flattening the subquery, so grouping sorts or hashes these values, not whole documents.
+  const rows = `SELECT ${inner.length ? inner.join(', ') : 'true'} FROM ${qualifiedTableName(database, collection)} WHERE ${predicates.length ? predicates.join(' AND ') : 'true'} OFFSET 0`
+  let query = `SELECT ${columns.join(', ')} FROM (${rows}) AS docs`
   if (groupBy.length) query += ` GROUP BY ${groupBy.map((_, i) => i + 1).join(', ')}`
 
   const having = parseWhere(req.having ?? []).map(([name, op, value]) => {

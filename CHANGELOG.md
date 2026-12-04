@@ -13,6 +13,26 @@ Pin a release tag (`ghcr.io/ezwrld/ezbase:1.17`) to control when you take upgrad
 
 ---
 
+## v1.22 — 2026-12-04
+
+Queries with long `in` lists use their index, and aggregates group small values instead of whole documents.
+
+### Fixed
+- **Planner statistics for declared fields.** Declared indexes are partial (`WHERE data->'field' IS NOT NULL`), and Postgres ignores a partial index's statistics, so it had no idea how values were distributed and guessed 0.5% of the table per `in` value. A 180-value `gameId in [...]` was estimated at 90% of the table and read with a full scan: Aura's NFL leaders aggregate took 17.4 s on 838k rows and hit the 15 s timeout. ezbase now keeps one `CREATE STATISTICS` object per declared equality field (`stx_*`, one per field, dropped when no declared index names the field) and analyzes the table when it adds one. The same query is an index scan in 68 ms.
+- **Aggregates project before grouping.** The aggregate SQL computes the grouped fields and aggregate inputs in a subquery, so the sort or hash carries those values instead of each full document. Grouping 155k rows went from 1.15 s (134 MB spilled to disk) to 273 ms. Results are unchanged.
+
+### Upgrade considerations
+- On first boot ezbase creates statistics objects for every declared equality field and runs `ANALYZE` once on each affected table, in the background after index sync. No rows or indexes change.
+- Hand-made statistics objects on `col_*` tables are dropped, like hand-made indexes.
+
+### Agent prompt
+```
+Update this project to ezbase 1.22 (image ghcr.io/ezwrld/ezbase:1.22). GET {ezbase}/api/health must report "1.22". SDK unchanged. Nothing to change in the app or indexes.json.
+Verify: a query or aggregate with a long `in` list on a declared field returns X-Ezbase-Index: declared {...} and a Server-Timing db duration in milliseconds, not seconds.
+```
+
+---
+
 ## v1.21 — 2026-11-21
 
 `indexes.json` is the only source of indexes. Queries never create one.
