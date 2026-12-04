@@ -13,6 +13,23 @@ Pin a release tag (`ghcr.io/ezwrld/ezbase:1.17`) to control when you take upgrad
 
 ---
 
+## v1.23 — 2026-12-04
+
+An aggregate can return up to 128 outputs (was 32).
+
+### Changed
+- **`select` takes up to 128 outputs.** Summing and counting every stat in a 53-stat catalog in one pass needs 107 outputs; at 32 it took four scans of the same rows.
+
+### Upgrade considerations
+None.
+
+### Agent prompt
+```
+Update this project to ezbase 1.23 (image ghcr.io/ezwrld/ezbase:1.23). GET {ezbase}/api/health must report "1.23". SDK unchanged. Aggregates may now select up to 128 outputs.
+```
+
+---
+
 ## v1.22 — 2026-12-04
 
 Queries with long `in` lists use their index, and aggregates group small values instead of whole documents.
