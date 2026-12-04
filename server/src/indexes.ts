@@ -2,11 +2,13 @@ import * as fs from 'node:fs'
 import {
   collectionExists,
   indexDefinition,
+  jsonPath,
   onCollectionCreated,
   qualifiedTableName,
   sanitizeField,
   schemaName,
   sql,
+  sqlIndexName,
   validateCollectionName,
   validateDatabaseName,
   type IndexDefinition,
@@ -100,6 +102,53 @@ function definitionsFor(database: string, collection: string): Map<string, Index
   return wanted
 }
 
+/**
+ * Planner statistics on every declared equality field. Declared indexes are partial, and
+ * Postgres ignores a partial index's statistics, so without these an `in` list of a few
+ * hundred values is estimated as most of the table and read with a full scan.
+ */
+function statisticsFor(database: string, collection: string): Map<string, string> {
+  const wanted = new Map<string, string>()
+  for (const index of declared.collections[collection]?.indexes ?? []) {
+    for (const field of index.equals ?? []) {
+      wanted.set(sqlIndexName(database, collection, 's', [field]).replace(/^idx_/, 'stx_'), jsonPath(field))
+    }
+  }
+  return wanted
+}
+
+async function syncStatistics(database: string, collection: string) {
+  const table = qualifiedTableName(database, collection)
+  const wanted = statisticsFor(database, collection)
+  const existing = await sql<{ name: string }[]>`
+    SELECT s.stxname AS name
+    FROM pg_statistic_ext s
+    JOIN pg_class t ON t.oid = s.stxrelid
+    JOIN pg_namespace n ON n.oid = t.relnamespace
+    WHERE n.nspname = ${`db_${database}`} AND t.relname = ${`col_${collection}`}
+  `
+  const have = new Set(existing.map((row) => row.name))
+  let created = 0
+  for (const [name, expr] of wanted) {
+    if (have.has(name)) continue
+    try {
+      await sql.unsafe(`CREATE STATISTICS IF NOT EXISTS ${schemaName(database)}."${name}" ON (${expr}) FROM ${table}`)
+      created++
+    } catch (error) {
+      console.error(`ezbase: creating statistics ${database}.${name} failed:`, error)
+    }
+  }
+  for (const name of have) {
+    if (wanted.has(name)) continue
+    await sql.unsafe(`DROP STATISTICS IF EXISTS ${schemaName(database)}."${name}"`)
+      .catch((error) => console.error(`ezbase: dropping statistics ${database}.${name} failed:`, error))
+  }
+  if (created) {
+    await sql.unsafe(`ANALYZE ${table}`)
+    console.log(`ezbase: added ${created} field statistics to ${database}.${collection}`)
+  }
+}
+
 const dropIndex = (database: string, name: string) =>
   sql.unsafe(`DROP INDEX CONCURRENTLY IF EXISTS ${schemaName(database)}."${name}"`)
 
@@ -144,6 +193,8 @@ async function applyTo(database: string, collection: string) {
       console.error(`ezbase: dropping ${database}.${row.name} failed:`, error)
     }
   }
+
+  await syncStatistics(database, collection)
 }
 
 async function databases(): Promise<string[]> {
