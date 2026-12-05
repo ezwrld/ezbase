@@ -13,6 +13,33 @@ Pin a release tag (`ghcr.io/ezwrld/ezbase:1.17`) to control when you take upgrad
 
 ---
 
+## v1.25 — 2026-12-05
+
+Postgres shuts down cleanly on every stop, nginx keeps no access log, and Shapes answers on large collections.
+
+### Fixed
+- **Clean Postgres shutdown.** Supervisor stopped Postgres with TERM, its "smart" shutdown, which waits for every session to end. Once the API stops, its in-flight statements keep running in orphaned sessions (an aggregate runs up to its 15 s timeout), and supervisor SIGKILLed Postgres after 10 s no matter how long Docker allowed. Aura prod's 1.24 upgrade booted with "database system was not properly shut down; automatic recovery in progress", which reset every `pg_stat` counter. Reproduced on 1.24 with Aura's own `stop_grace_period: 60s`: SIGKILL at 10.8 s. Postgres now gets INT (fast shutdown: end sessions, checkpoint) and 60 s. The same stop finishes in 0.5–2.2 s under load, inside Docker's default 10 s, and the next boot logs "database system was shut down at …". The API still stops first.
+- **No nginx access log** (#27). The bundled nginx appended every request to `/var/log/nginx/access.log` until the container was recreated: 5.3 GB filled Aura's disk and stopped Postgres in November, and crew's grew 71 MB a day. ezbase's own request analytics (Console → Activity) already record traffic, so `access_log off;` is now in the image. nginx errors still go to `/var/log/supervisor/nginx.log` (rotated, 50 MB × 10).
+- **Shapes on large collections.** Analysis copied up to 25,000 whole documents into a temp table first, so a collection under 25,000 rows was copied in full, TOAST included. Aura's `games` (19,848 documents, 437 MB) hit the 20 s limit every time (31 s on dev, 44 s on prod), and `market_consensus` took 6.6–18 s. Shapes now samples document ids without reading documents, reads each sampled document once, walks the first 10 elements of each array, and sizes the sample to about 100,000 values and at most 64 MB of stored documents. Collections over 1M rows use Postgres' row estimate instead of counting every row. On the same real data, `games` takes 0.8–1.0 s (was 23–24 s) and `market_consensus` 0.5–0.9 s.
+- **Shapes samples the whole table.** The old sample took the first documents in storage order and skipped the newest part of large tables. On `games` it reported a field present in 15.9% of documents that is present in 50.3%, and on `market_consensus` it missed 9 of 36 fields. The new sample is within 3.4 points of a full count on every top-level field.
+- Shapes names the TypeScript interface for `market_consensus` `MarketConsensus` (was `MarketConsensu`), and the console shows the collection's exact document count above it.
+
+### Upgrade considerations
+- The first stop of a container still running 1.24 or older uses the old shutdown. From the first 1.25 container on, a plain `docker stop` or `docker compose up -d` stops cleanly. No compose changes are needed; an existing `stop_grace_period` can stay.
+- `GET .../shapes` reports `total` for a collection over 1M rows as Postgres' row estimate rounded to three significant digits (`1930000`). `/stats` still counts exactly.
+- `/var/log/nginx/access.log` stays 0 bytes. If you mount your own `nginx.conf` only to turn the access log off, you can remove that mount.
+
+### Agent prompt
+```
+Update this project to ezbase 1.25 (image ghcr.io/ezwrld/ezbase:1.25). GET {ezbase}/api/health must report "1.25". SDK unchanged. Nothing to change in the app or compose file.
+Optional: if you mount a custom nginx.conf at /etc/nginx/nginx.conf only for `access_log off;`, 1.25 does that itself and the mount can go.
+Verify after the upgrade: restart the ezbase container once (docker restart <container>), then run
+  docker exec <container> sh -c 'grep -E "shut down at|not properly shut down" /tmp/pg-init.log | tail -1'
+It must print "database system was shut down at <the restart time>". (The boot right after the upgrade reflects the old image's stop; judge by this restart.)
+```
+
+---
+
 ## v1.24 — 2026-12-04
 
 Aggregates read each top-level field of a document once.

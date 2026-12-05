@@ -9,8 +9,14 @@ import { qualifiedTableName, sanitizeField, sql } from './db.js'
  */
 
 const SAMPLE_SIZE = 25_000
-const MIN_SAMPLE = 5_000
-const WALK_TARGET = 500_000
+// Stored (compressed) document bytes the sample may read; large documents get a smaller sample.
+const SAMPLE_BYTES = 64 * 1024 * 1024
+const WALK_TARGET = 100_000
+// Documents walked first to measure how many values a document holds.
+const PROBE = 100
+// Elements of each array walked; long arrays of same-shaped elements add rows, not information.
+const ARRAY_ELEMENTS = 10
+const COUNT_LIMIT = 1_000_000
 const MAX_DEPTH = 3
 const ENUM_MAX_VALUES = 12
 const TIMEOUT_MS = 20_000
@@ -51,25 +57,38 @@ export async function analyzeShapes(database: string, collection: string, by?: s
   return sql.begin(async (tx) => {
     await tx.unsafe(`SET LOCAL statement_timeout = ${TIMEOUT_MS}`)
     await tx.unsafe(`SET LOCAL work_mem = '64MB'`)
-    const [{ total }] = await tx.unsafe(`SELECT count(*)::int AS total FROM ${table}`)
+    // Counting a large table reads all of it; past COUNT_LIMIT rows the planner's estimate stands in.
+    const [{ estimate }] = await tx.unsafe(`SELECT reltuples::float AS estimate FROM pg_class WHERE oid = $1::regclass`, [table])
+    const total =
+      estimate >= COUNT_LIMIT ? roundEstimate(estimate) : (await tx.unsafe(`SELECT count(*)::int AS total FROM ${table}`))[0].total
     const percent = total <= SAMPLE_SIZE ? 100 : Math.min(100, (SAMPLE_SIZE / total) * 100 * 1.2)
+    // Ids from pages across the whole table, in a repeatable random order, up to SAMPLE_BYTES of stored
+    // documents. pg_column_size reads a TOASTed document's size from its pointer, so no document is read here.
     await tx.unsafe(`CREATE TEMP TABLE shape_sample ON COMMIT DROP AS
-      SELECT id, data, (SELECT coalesce(string_agg(k, ',' ORDER BY k), '') FROM jsonb_object_keys(data) k) AS keys
-      FROM ${table} TABLESAMPLE SYSTEM (${percent}) REPEATABLE (1) LIMIT ${SAMPLE_SIZE}`)
-    // Wide documents walk into many more values; keep the walk near WALK_TARGET values.
-    const [{ perDoc }] = await tx.unsafe(`${walkSql('(SELECT id, data FROM shape_sample LIMIT 300)')} SELECT (count(*)::float / greatest(count(DISTINCT id), 1)) AS "perDoc" FROM walk`)
-    const keep = Math.max(MIN_SAMPLE, Math.min(SAMPLE_SIZE, Math.round(WALK_TARGET / Math.max(1, perDoc))))
-    await tx.unsafe(`DELETE FROM shape_sample WHERE id NOT IN (SELECT id FROM shape_sample LIMIT ${keep})`)
-    // Array elements repeat within a document; deduplicating them here makes every count below a document count.
-    await tx.unsafe(`CREATE TEMP TABLE shape_walk ON COMMIT DROP AS ${walkSql('shape_sample')},
+      SELECT id, n, ''::text AS keys FROM (
+        SELECT id, row_number() OVER w AS n, sum(bytes) OVER w - bytes AS before
+        FROM (SELECT id, pg_column_size(data) AS bytes FROM ${table} TABLESAMPLE SYSTEM (${percent}) REPEATABLE (1)) s
+        WINDOW w AS (ORDER BY md5(id))
+      ) r WHERE n <= ${SAMPLE_SIZE} AND before < ${SAMPLE_BYTES}`)
+    await tx.unsafe(`ANALYZE shape_sample`)
+    // Each sampled document is read once. Array elements repeat within a document;
+    // deduplicating them makes every count below a document count.
+    const walkDocs = (where: string) => `${walkSql(`(SELECT t.id, t.data FROM shape_sample s JOIN ${table} t USING (id) WHERE ${where})`)},
       typed AS (
-        SELECT id, path, strpos(path, '[]') > 0 AS arr, jsonb_typeof(value) AS type,
-          CASE WHEN jsonb_typeof(value) IN ('string', 'boolean') THEN value #>> '{}' END AS text
-        FROM walk
+        SELECT id, path, depth, strpos(path, '[]') > 0 AS arr, jsonb_typeof(value) AS type, value FROM walk
       )
-      SELECT id, path, type, text FROM typed WHERE NOT arr
+      SELECT id, path, depth, type, CASE WHEN type IN ('string', 'boolean', 'number') THEN value #>> '{}' END AS text FROM typed WHERE NOT arr
       UNION ALL
-      SELECT DISTINCT id, path, type, text FROM typed WHERE arr`)
+      SELECT DISTINCT id, path, depth, type, CASE WHEN type IN ('string', 'boolean') THEN value #>> '{}' END FROM typed WHERE arr`
+    // Wide documents walk into many more values; the probe sets how many documents keep the walk near WALK_TARGET values.
+    await tx.unsafe(`CREATE TEMP TABLE shape_walk ON COMMIT DROP AS ${walkDocs(`s.n <= ${PROBE}`)}`)
+    const [{ perDoc }] = await tx.unsafe(`SELECT count(*)::float / greatest(count(DISTINCT id), 1) AS "perDoc" FROM shape_walk`)
+    const keep = Math.max(PROBE, Math.min(SAMPLE_SIZE, Math.round(WALK_TARGET / Math.max(1, perDoc))))
+    await tx.unsafe(`DELETE FROM shape_sample WHERE n > ${keep}`)
+    await tx.unsafe(`INSERT INTO shape_walk ${walkDocs(`s.n > ${PROBE}`)}`)
+    await tx.unsafe(`UPDATE shape_sample s SET keys = k.keys
+      FROM (SELECT id, string_agg(path, ',' ORDER BY path) AS keys FROM shape_walk WHERE depth = 1 GROUP BY id) k
+      WHERE k.id = s.id`)
 
     const [{ sampled }] = await tx.unsafe(`SELECT count(*)::int AS sampled FROM shape_sample`)
     const typeRows = await tx.unsafe(`
@@ -77,7 +96,7 @@ export async function analyzeShapes(database: string, collection: string, by?: s
       UNION ALL
       SELECT path, type, count(*)::int FROM shape_walk WHERE strpos(path, '[]') = 0 GROUP BY path, type`)
     const valueRows = await tx.unsafe(`
-      WITH vals AS (SELECT path, text AS value, count(*)::int AS docs FROM shape_walk WHERE text IS NOT NULL GROUP BY path, text),
+      WITH vals AS (SELECT path, text AS value, count(*)::int AS docs FROM shape_walk WHERE type IN ('string', 'boolean') GROUP BY path, text),
       card AS (SELECT path FROM vals GROUP BY path HAVING count(*) <= ${ENUM_MAX_VALUES} AND sum(docs) >= 20 * count(*))
       SELECT vals.* FROM vals JOIN card USING (path) ORDER BY path, docs DESC`)
     const shapeRows = await tx.unsafe(`
@@ -116,7 +135,13 @@ export async function analyzeShapes(database: string, collection: string, by?: s
   })
 }
 
-/** Every field path of every document in `source`, three levels deep, arrays as `path[]`. */
+/** Three significant digits, so an estimate does not read as an exact count. */
+function roundEstimate(n: number): number {
+  const step = 10 ** Math.max(0, Math.floor(Math.log10(n)) - 2)
+  return Math.round(n / step) * step
+}
+
+/** Every field path of every document in `source`, three levels deep, arrays as `path[]` (first ARRAY_ELEMENTS elements). */
 function walkSql(source: string): string {
   return `WITH RECURSIVE walk(id, path, value, depth) AS (
       SELECT s.id, e.key, e.value, 1 FROM ${source} s, jsonb_each(s.data) e
@@ -127,7 +152,8 @@ function walkSql(source: string): string {
           FROM jsonb_each(CASE WHEN jsonb_typeof(w.value) = 'object' THEN w.value END) e
         UNION ALL
         SELECT w.path || '[]', a.value
-          FROM jsonb_array_elements(CASE WHEN jsonb_typeof(w.value) = 'array' THEN w.value END) a
+          FROM jsonb_array_elements(CASE WHEN jsonb_typeof(w.value) = 'array' THEN w.value END) WITH ORDINALITY a(value, n)
+          WHERE a.n <= ${ARRAY_ELEMENTS}
       ) c
       WHERE w.depth < ${MAX_DEPTH}
     )`
@@ -153,9 +179,10 @@ async function pickDiscriminator(tx: any, fields: FieldShape[], sampled: number)
 
 async function groupShapes(tx: any, by: string) {
   const rows = await tx.unsafe(
-    `SELECT coalesce(data #>> $1, 'null') AS value, count(*)::int AS documents, count(DISTINCT keys)::int AS shapes
-     FROM shape_sample GROUP BY 1 ORDER BY documents DESC LIMIT 20`,
-    [`{${by.split('.').join(',')}}`]
+    `SELECT coalesce(w.text, 'null') AS value, count(*)::int AS documents, count(DISTINCT s.keys)::int AS shapes
+     FROM shape_sample s LEFT JOIN shape_walk w ON w.id = s.id AND w.path = $1 AND w.depth = $2
+     GROUP BY 1 ORDER BY documents DESC LIMIT 20`,
+    [by, by.split('.').length]
   )
   return rows.map((r: any) => ({ value: r.value, documents: r.documents, shapes: r.shapes }))
 }
@@ -254,7 +281,7 @@ function typeName(collection: string): string {
   const words = collection.replace(/([a-z0-9])([A-Z])/g, '$1 $2').split(/[^A-Za-z0-9]+/).filter(Boolean)
   if (words.length) {
     const last = words[words.length - 1]
-    words[words.length - 1] = last.endsWith('ies') ? last.slice(0, -3) + 'y' : last.endsWith('ses') ? last.slice(0, -2) : last.endsWith('s') && !last.endsWith('ss') ? last.slice(0, -1) : last
+    words[words.length - 1] = last.endsWith('ies') ? last.slice(0, -3) + 'y' : last.endsWith('ses') ? last.slice(0, -2) : /[^ius]s$/.test(last) ? last.slice(0, -1) : last
   }
   const name = words.map((w) => w[0].toUpperCase() + w.slice(1)).join('')
   return /^[A-Za-z]/.test(name) ? name : `Doc${name}`

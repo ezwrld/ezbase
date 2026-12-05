@@ -25,7 +25,7 @@ type Shapes = {
 
 const TYPE_ORDER: JsonType[] = ['string', 'number', 'boolean', 'object', 'array', 'null']
 
-export function ShapesTab({ database, collection }: { database: string; collection: string }) {
+export function ShapesTab({ database, collection, total }: { database: string; collection: string; total: number | null }) {
   const [data, setData] = useState<Shapes | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [open, setOpen] = useState<Set<string>>(new Set())
@@ -136,8 +136,8 @@ export function ShapesTab({ database, collection }: { database: string; collecti
         <div>
           <h1 className="font-mono text-2xl font-semibold text-zinc-900">{collection}</h1>
           <div className="mt-1 flex gap-3 text-sm text-zinc-500">
-            <span>{num(data.total)} documents</span>
-            {data.sampled < data.total && <span className="border-l border-zinc-200 pl-3">sampled {num(data.sampled)}</span>}
+            <span>{num(total ?? data.total)} documents</span>
+            {data.sampled < (total ?? data.total) && <span className="border-l border-zinc-200 pl-3">sampled {num(data.sampled)}</span>}
           </div>
         </div>
         {data.issues.length > 0 && (
