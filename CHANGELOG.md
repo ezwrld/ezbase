@@ -13,6 +13,36 @@ Pin a release tag (`ghcr.io/ezwrld/ezbase:1.17`) to control when you take upgrad
 
 ---
 
+## v1.26 — 2026-12-05
+
+Admins delete every document matching a query in one call.
+
+### Added
+- **Delete by query.** `DELETE /api/collections/:col?where=[...]` (and `/api/db/:database/collections/:col?where=[...]`) deletes every document matching `where` in one SQL `DELETE ... WHERE` and returns `{ "deleted": n }`. It uses the read query's `where` (operators, nested paths, `created`/`updated`, `in` subqueries), so a filter that works on a GET deletes exactly what that GET returns. Before this the only delete was by id, one HTTP call per document. On a real 226,277-row day of Aura's `api_usage_events` in a 2.7M-row, 5 GB collection, the delete took 0.7 s through the declared `created` index.
+- Admin key only: a user token gets 403 whatever `rules.json` allows, no token gets 401. A missing or empty `where` is a 400.
+- No statement timeout applies, and the request keeps its connection past the server's 60 s idle limit (a delete held 73 s behind a table lock still returned its count).
+- Realtime: one change event per bulk delete. Every collection, query and document listener on the collection refetches its snapshot once. Restores now refresh document listeners too.
+- SDK `@ezwrld/ezbase` 1.11.0: `query.delete()` returns the count: `admin.collection('x').where('created', '<', cutoff).delete()`.
+
+### Upgrade considerations
+None.
+
+### Agent prompt
+```
+Update this project to ezbase 1.26 (image ghcr.io/ezwrld/ezbase:1.26, SDK @ezwrld/ezbase 1.11.0). GET {ezbase}/api/health must report "1.26". Nothing else changes.
+New: delete by query, admin key only. It deletes every document the same where would read, in one statement, and returns the count:
+  const deleted = await admin.collection('api_usage_events')
+    .where('created', '>=', from).where('created', '<', to).delete()
+  or: curl -X DELETE -G "$EZBASE/api/collections/api_usage_events" -H "Authorization: Bearer $ADMIN_KEY" \
+        --data-urlencode 'where=[["created",">=",FROM_MS],["created","<",TO_MS]]'   → {"deleted":226277}
+- At least one where clause is required (400 otherwise). User tokens get 403.
+- `created` / `updated` are the document timestamps (the created_at / updated_at columns, epoch ms). A where on "created_at" filters a data field of that name instead, which usually matches nothing.
+- Run the same where as a count first (POST .../aggregate {"where": [...], "select": {"n": ["count"]}}) and compare it with `deleted`.
+- Keep a declared index on the range field ({"orderedBy": "created"}); the response's X-Ezbase-Index header names the index used.
+```
+
+---
+
 ## v1.25 — 2026-12-05
 
 Postgres shuts down cleanly on every stop, nginx keeps no access log, and Shapes answers on large collections.

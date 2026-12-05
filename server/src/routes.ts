@@ -11,6 +11,7 @@ import {
   parseFields,
   parseWhere,
   prepareAggregate,
+  prepareDelete,
   prepareQuery,
   truncationError,
   subqueryCollections,
@@ -277,7 +278,7 @@ function collectionRoutes(getDatabase: (c: Context) => string) {
       await sendSnapshot()
 
       const unsub = await subscribe(database, collection, async (event) => {
-        if (event.id !== id) return
+        if (event.id !== id && event.id !== '*') return
         try {
           await sendSnapshot()
         } catch {}
@@ -696,6 +697,41 @@ function collectionRoutes(getDatabase: (c: Context) => string) {
     await publishChange({ type: 'modified', id: doc.id, collection, database })
     c.header('ETag', documentEtag(doc.updated))
     return c.json(doc)
+  })
+
+  // ── Delete by query (admin): one DELETE with the read query's WHERE ──
+  app.delete('/collections/:collection', async (c) => {
+    const role = c.get('role') || 'anonymous'
+    if (role !== 'admin') {
+      return c.json({ error: role === 'anonymous' ? 'Unauthorized' : 'Forbidden' }, role === 'anonymous' ? 401 : 403)
+    }
+    const collection = c.req.param('collection')
+    const database = getDatabase(c)
+    let prepared: ReturnType<typeof prepareDelete>
+    try {
+      const wheres = parseWhere(c.req.query('where'))
+      if (wheres.length === 0) {
+        return c.json({ error: 'where is required to delete by query' }, 400)
+      }
+      const resolved = await resolveSubqueries(c, database, wheres)
+      if (!resolved.ok) return resolved.response
+      if (!(await collectionExists(database, collection))) return c.json({ deleted: 0 })
+      prepared = prepareDelete(database, collection, wheres, resolved.subqueries)
+    } catch (error) {
+      return c.json({ error: error instanceof Error ? error.message : 'Invalid query' }, 400)
+    }
+
+    // A large delete can run past Bun's idle timeout before the response starts.
+    ;(c.env as { timeout?: (req: Request, seconds: number) => void } | undefined)?.timeout?.(c.req.raw, 0)
+    c.header('X-Ezbase-Index', prepared.index)
+    const t0 = performance.now()
+    const result = await sql.unsafe(prepared.query, prepared.params as any[])
+    const ms = performance.now() - t0
+    c.header('Server-Timing', `db;dur=${ms.toFixed(1)}`)
+    recordUnserved(database, collection, prepared.unserved, ms)
+
+    if (result.count > 0) await publishChange({ type: 'removed', id: '*', collection, database })
+    return c.json({ deleted: result.count })
   })
 
   app.delete('/collections/:collection/:id', async (c) => {

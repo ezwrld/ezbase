@@ -917,6 +917,20 @@ class QueryRef<T = Record<string, unknown>, Result = T> {
     return res.json()
   }
 
+  /**
+   * Delete every matching document in one statement and return how many were deleted.
+   * Admin key only; needs at least one where clause.
+   */
+  async delete(): Promise<number> {
+    const params = new URLSearchParams({ where: JSON.stringify(this.wheres) })
+    const res = await fetch(`${this._basePath()}?${params}`, {
+      method: 'DELETE',
+      headers: this.ez._authHeaders(),
+    })
+    if (!res.ok) throw new Error(`${this.ez['_errorPrefix']}: ${res.status} ${await res.text()}`)
+    return ((await res.json()) as { deleted: number }).deleted
+  }
+
   /** Collected from stream(), so no single string holds the response (JS strings top out at 512 MB). */
   async get(): Promise<Document<Result>[]> {
     const docs: Document<Result>[] = []

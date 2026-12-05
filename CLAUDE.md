@@ -25,7 +25,7 @@ Detailed specs and plans live in `docs/`:
 
 ## What's built
 
-- **Document CRUD** — create, read, update (full + partial), delete via REST
+- **Document CRUD** — create, read, update (full + partial), delete via REST; admin delete by query (`DELETE /collections/:col?where=`, one SQL DELETE)
 - **Real-time** — SSE subscriptions at collection, document, and query level
 - **Query filtering** — `where` (`== != < > <= >= in`, dotted nested paths, `in` arrays or same-database subqueries), `orderBy`, `order`, `limit`
 - **Declared indexes** — `/data/indexes.json` (`collections.<name>.indexes: [{ equals, orderedBy }]`) is the only source of indexes: when present, ezbase builds declared ones concurrently and drops every other non-unique index on `col_*` tables; without it, existing indexes are left alone. Queries never run DDL. Every list/aggregate response carries `X-Ezbase-Index` (declared entry or the one to add) and `Server-Timing`; undeclared queries are recorded with count + total ms in `_ezbase_unserved` (14 days); admin `X-Ezbase-Explain: 1` / SDK `.explain()` adds the real plan; `GET /api/indexes` status; `GET /api/indexes/suggested` a complete starting file
@@ -118,6 +118,7 @@ Legacy routes (`/api/collections/...`) target the `default` database. Named data
 | PUT | `/collections/:col/:id` | Replace document (upsert, default db) |
 | PATCH | `/collections/:col/:id` | Partial update (default db) |
 | DELETE | `/collections/:col/:id` | Delete document (default db) |
+| DELETE | `/collections/:col` | Delete every document matching `?where=` (admin, where required) → `{ deleted }` |
 | GET | `/collections/:col/sse` | SSE (collection/query, default db) |
 | GET | `/collections/:col/:id/sse` | SSE (document, default db) |
 | GET | `/collections/:col/permissions` | Get permission level (legacy compat, admin) |
