@@ -262,7 +262,7 @@ function CollectionView({ total }: { total: number | null }) {
   if (!db || !collection) return null
   if (tab === 'query') return <QueryTab database={db} collection={collection} />
   if (tab === 'indexes') return <IndexesTab database={db} collection={collection} />
-  if (tab === 'shapes') return <ShapesTab database={db} collection={collection} />
+  if (tab === 'shapes') return <ShapesTab database={db} collection={collection} total={total} />
   return <DocumentsTab database={db} collection={collection} docId={doc ? decodeURIComponent(doc) : null} total={total} />
 }
 
