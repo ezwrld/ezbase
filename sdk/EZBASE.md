@@ -90,6 +90,17 @@ const doc = await ez.collection('todos').doc('m5x8k2j...').update({ done: true }
 await ez.collection('todos').doc('m5x8k2j...').delete()
 ```
 
+### Delete by query (admin)
+
+Deletes every document matching the `where` clauses in one statement and returns the count. Admin key only (403 for user tokens); at least one `where` is required.
+
+```ts
+const deleted = await admin.collection('api_usage_events')
+  .where('created', '>=', Date.UTC(2026, 8, 29))
+  .where('created', '<', Date.UTC(2026, 8, 30))
+  .delete()
+```
+
 ## Queries
 
 Chainable filters on a collection. All queries return `Document[]`.

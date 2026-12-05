@@ -132,6 +132,28 @@ await ez.collection('todos').doc('xk29f...').set({ title: 'New', status: 'replac
 await ez.collection('todos').doc('xk29f...').delete()
 ```
 
+### Delete by query (admin)
+
+`.delete()` on a query deletes every matching document in one SQL `DELETE ... WHERE` and returns how many it deleted. It takes the same `where` clauses as `.get()` (operators, nested paths, `created`/`updated`, `in` subqueries), so check the match with a read first. Admin key only: a user token gets 403 whatever `rules.json` allows. At least one `where` clause is required (400 without one).
+
+```typescript
+// Trim one UTC day of usage events by their ezbase timestamp
+const deleted = await admin.collection('api_usage_events')
+  .where('created', '>=', Date.UTC(2026, 8, 29))
+  .where('created', '<', Date.UTC(2026, 8, 30))
+  .delete()
+// → 226277
+```
+
+```bash
+curl -X DELETE -G "$EZBASE/api/collections/api_usage_events" \
+  -H "Authorization: Bearer $ADMIN_KEY" \
+  --data-urlencode 'where=[["created",">=",1790640000000],["created","<",1790726400000]]'
+# → {"deleted":226277}
+```
+
+`created` and `updated` are the document timestamps (the `created_at` / `updated_at` columns). `created_at` inside a `where` means a field of that name in your data. Declare an index for the range (`{ "orderedBy": "created" }`) and the response's `X-Ezbase-Index` names it. There is no statement timeout; 226,277 rows from a 2.7M-row, 5 GB collection took 0.7 s. Realtime: one change event for the whole delete, so every collection, query and document listener on that collection refetches its snapshot once.
+
 ### Document Shape
 
 Every document returned by the SDK:
@@ -912,6 +934,7 @@ All endpoints under `/api` on port 7003. Auth via `Authorization: Bearer <token>
 | PUT | `/collections/:col/:id` | Replace doc (upsert) |
 | PATCH | `/collections/:col/:id` | Partial update (merge); send the GET `ETag` as `If-Match` for an atomic conditional update |
 | DELETE | `/collections/:col/:id` | Delete doc |
+| DELETE | `/collections/:col?where=[...]` | Delete every doc matching `where` (admin, `where` required) → `{ deleted }` |
 
 ### Real-time
 
@@ -962,6 +985,7 @@ All document/collection/permission/SSE routes also work under `/api/db/:database
 | PUT | `/db/:db/collections/:col/:id` | Replace doc in named db |
 | PATCH | `/db/:db/collections/:col/:id` | Partial update in named db |
 | DELETE | `/db/:db/collections/:col/:id` | Delete doc in named db |
+| DELETE | `/db/:db/collections/:col?where=[...]` | Delete by query in named db (admin) |
 | GET | `/db/:db/collections/:col/sse` | SSE stream in named db |
 | GET | `/db/:db/collections/:col/:id/sse` | SSE stream (single doc) in named db |
 | GET | `/db/:db/collections` | List collections the caller can read in named db |

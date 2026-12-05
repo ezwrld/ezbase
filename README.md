@@ -75,7 +75,7 @@ Rule filters are applied to queries automatically and enforced on writes: in an 
 
 ## Features
 
-- **Documents** — schemaless JSONB, per-collection Postgres tables, `where`/`orderBy`/`limit` queries with nested paths and `in` subqueries, typed top-level `select`
+- **Documents** — schemaless JSONB, per-collection Postgres tables, `where`/`orderBy`/`limit` queries with nested paths and `in` subqueries, typed top-level `select`, admin delete by query
 - **Aggregation** — `groupBy` with `count`/`countDistinct`/`sum`/`avg`/`min`/`max` and `having`, computed in Postgres
 - **Indexes** — automatic per-query btrees, or declared in `indexes.json`; every query reports the index it used
 - **Realtime** — SSE subscriptions on collections, queries, or single documents

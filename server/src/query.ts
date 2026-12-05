@@ -295,6 +295,22 @@ export function prepareQuery(
   }
 }
 
+/** One DELETE with the read query's WHERE (admin only, so no rule filters). */
+export function prepareDelete(
+  database: string,
+  collection: string,
+  wheres: WhereClause[],
+  subqueries?: SubqueryAccess
+): IndexUse & { query: string; params: unknown[] } {
+  const params: unknown[] = []
+  const predicates = wherePredicates(wheres, undefined, params, { database, subqueries })
+  return {
+    ...indexUse(collection, wheres, undefined, undefined, null),
+    query: `DELETE FROM ${qualifiedTableName(database, collection)} WHERE ${predicates.join(' AND ')}`,
+    params,
+  }
+}
+
 // ── Aggregation ──────────────────────────────────────────────
 
 const AGGREGATE_FNS = ['count', 'countDistinct', 'sum', 'avg', 'min', 'max'] as const
