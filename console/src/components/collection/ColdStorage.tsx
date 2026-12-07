@@ -116,7 +116,7 @@ export function ColdStorage({ database, collection }: { database: string; collec
       </button>
       {on && cold && cold.rows > 0 && (
         <span className="text-zinc-500">
-          Turn off: <span className="font-mono tabular-nums text-zinc-700">{num(cold.rows)}</span> rows back hot
+          <span className="font-mono tabular-nums text-zinc-700">{num(cold.rows)}</span> rows back hot
         </span>
       )}
     </form>
