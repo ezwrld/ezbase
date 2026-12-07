@@ -394,12 +394,13 @@ type BlockRef = { id: string; rows: number; checksum: string; payload: Buffer }
 
 /**
  * Block lookups by key or id go through the GIN indexes. With few blocks the planner picks a
- * sequential scan, which detoasts every block's key list, a cost it does not count.
+ * sequential scan, which detoasts every block's key list, a cost it does not count. JIT is off
+ * because the disabled scan's cost would otherwise trigger compiling a sub-millisecond query.
  */
 async function viaIndex<T extends readonly any[]>(tx: Tx, query: string, params: unknown[]): Promise<T> {
-  await tx.unsafe('SET LOCAL enable_seqscan = off')
+  await tx.unsafe('SET LOCAL enable_seqscan = off; SET LOCAL jit = off')
   const rows = await tx.unsafe(query, params as any[])
-  await tx.unsafe('SET LOCAL enable_seqscan TO DEFAULT')
+  await tx.unsafe('SET LOCAL enable_seqscan TO DEFAULT; SET LOCAL jit TO DEFAULT')
   return rows as unknown as T
 }
 
