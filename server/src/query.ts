@@ -59,11 +59,11 @@ export function parseWhere(whereParam?: string | unknown): WhereClause[] {
   return parsed as WhereClause[]
 }
 
-function isSubquery(value: unknown): value is Subquery {
+export function isSubquery(value: unknown): value is Subquery {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
 }
 
-function parseSubquery(value: Subquery): Required<Subquery> {
+export function parseSubquery(value: Subquery): Required<Subquery> {
   if (typeof value.collection !== 'string' || !value.collection) {
     throw new Error('in subquery requires a collection')
   }
@@ -118,7 +118,7 @@ function inSubquery(
   if (!access.exists) return 'false'
 
   const inner = wherePredicates(sub.where, access.filters, params, { ...ctx, subqueries: undefined })
-  const table = qualifiedTableName(ctx.database, sub.collection)
+  const table = ctx.sources?.get(sub.collection) ?? qualifiedTableName(ctx.database, sub.collection)
   const filter = inner.length ? ` WHERE ${inner.join(' AND ')}` : ''
   const selected = sub.field === 'id' ? 'to_jsonb(id)' : jsonPath(sub.field)
   return `${jsonPath(field)} = ANY(ARRAY(SELECT ${selected} FROM ${table}${filter}))`
@@ -127,6 +127,8 @@ function inSubquery(
 type WhereContext = {
   database: string
   subqueries?: SubqueryAccess
+  /** Per collection, the FROM source that unions its cold rows in, for collections with cold rows. */
+  sources?: Map<string, string>
 }
 
 function docFilterPredicates(params: unknown[], docFilters: AppliedFilter[] | undefined): string[] {
@@ -142,7 +144,7 @@ function docFilterPredicates(params: unknown[], docFilters: AppliedFilter[] | un
   return predicates
 }
 
-function wherePredicates(
+export function wherePredicates(
   wheres: WhereClause[],
   docFilters: AppliedFilter[] | undefined,
   params: unknown[],
@@ -245,12 +247,13 @@ export function buildQuerySql(
   offsetParam?: string,
   fields?: string[],
   subqueries?: SubqueryAccess,
-  uncapped = false
-): { query: string; params: unknown[]; cap: number | null; stream: boolean } {
+  uncapped = false,
+  sources?: Map<string, string>
+): { query: string; params: unknown[]; cap: number | null; stream: boolean; limitRows: number | null } {
   const params: unknown[] = []
-  const predicates = wherePredicates(parseWhere(whereParam), docFilters, params, { database, subqueries })
+  const predicates = wherePredicates(parseWhere(whereParam), docFilters, params, { database, subqueries, sources })
 
-  let query = `SELECT ${selectClause(fields)} FROM ${qualifiedTableName(database, collection)} WHERE ${predicates.length ? predicates.join(' AND ') : 'true'}`
+  let query = `SELECT ${selectClause(fields)} FROM ${sources?.get(collection) ?? qualifiedTableName(database, collection)} WHERE ${predicates.length ? predicates.join(' AND ') : 'true'}`
 
   if (orderBy) {
     const dir = (order || 'asc').toLowerCase() === 'desc' ? 'DESC' : 'ASC'
@@ -264,7 +267,8 @@ export function buildQuerySql(
   query += pushLimit(params, cap)
   query += appendOffset(params, offsetParam)
 
-  return { query, params, cap: cap.strict ? cap.rows : null, stream: cap.rows === null || cap.rows > MAX_LIMIT }
+  const limitRows = cap.rows === null ? null : cap.strict ? cap.rows + 1 : cap.rows
+  return { query, params, cap: cap.strict ? cap.rows : null, stream: cap.rows === null || cap.rows > MAX_LIMIT, limitRows }
 }
 
 /** Which declared index serves a query, and the indexes.json entry that would serve it when none does. */
@@ -287,11 +291,12 @@ export function prepareQuery(
   offsetParam?: string,
   fields?: string[],
   subqueries?: SubqueryAccess,
-  uncapped = false
-): IndexUse & { query: string; params: unknown[]; cap: number | null; stream: boolean } {
+  uncapped = false,
+  sources?: Map<string, string>
+): IndexUse & { query: string; params: unknown[]; cap: number | null; stream: boolean; limitRows: number | null } {
   return {
     ...indexUse(collection, parseWhere(whereParam), docFilters, orderBy, 'created'),
-    ...buildQuerySql(database, collection, whereParam, orderBy, order, limitParam, docFilters, offsetParam, fields, subqueries, uncapped),
+    ...buildQuerySql(database, collection, whereParam, orderBy, order, limitParam, docFilters, offsetParam, fields, subqueries, uncapped, sources),
   }
 }
 
@@ -300,10 +305,11 @@ export function prepareDelete(
   database: string,
   collection: string,
   wheres: WhereClause[],
-  subqueries?: SubqueryAccess
+  subqueries?: SubqueryAccess,
+  sources?: Map<string, string>
 ): IndexUse & { query: string; params: unknown[] } {
   const params: unknown[] = []
-  const predicates = wherePredicates(wheres, undefined, params, { database, subqueries })
+  const predicates = wherePredicates(wheres, undefined, params, { database, subqueries, sources })
   return {
     ...indexUse(collection, wheres, undefined, undefined, null),
     query: `DELETE FROM ${qualifiedTableName(database, collection)} WHERE ${predicates.join(' AND ')}`,
@@ -380,7 +386,8 @@ export function buildAggregateSql(
   req: AggregateRequest,
   docFilters?: AppliedFilter[],
   subqueries?: SubqueryAccess,
-  uncapped = false
+  uncapped = false,
+  sources?: Map<string, string>
 ): { query: string; params: unknown[]; cap: number | null } {
   const params: unknown[] = []
   const groupBy = req.groupBy ?? []
@@ -405,10 +412,10 @@ export function buildAggregateSql(
     ...outputs.map(({ name, expr }) => `${expr} AS "${name}"`),
   ]
 
-  const predicates = wherePredicates(req.where ?? [], docFilters, params, { database, subqueries })
+  const predicates = wherePredicates(req.where ?? [], docFilters, params, { database, subqueries, sources })
   const fields = tops.map((top, i) => `${jsonPath(top)} AS "field:${i}"`)
   // OFFSET 0 keeps Postgres from flattening each subquery, so documents are read once and grouping sorts or hashes small values.
-  const docs = `SELECT ${fields.length ? fields.join(', ') : 'true'} FROM ${qualifiedTableName(database, collection)} WHERE ${predicates.length ? predicates.join(' AND ') : 'true'} OFFSET 0`
+  const docs = `SELECT ${fields.length ? fields.join(', ') : 'true'} FROM ${sources?.get(collection) ?? qualifiedTableName(database, collection)} WHERE ${predicates.length ? predicates.join(' AND ') : 'true'} OFFSET 0`
   const rows = `SELECT ${values.length ? values.join(', ') : 'true'} FROM (${docs}) AS docs OFFSET 0`
   let query = `SELECT ${columns.join(', ')} FROM (${rows}) AS vals`
   if (groupBy.length) query += ` GROUP BY ${groupBy.map((_, i) => i + 1).join(', ')}`
@@ -445,11 +452,12 @@ export function prepareAggregate(
   req: AggregateRequest,
   docFilters?: AppliedFilter[],
   isAdmin = false,
-  subqueries?: SubqueryAccess
+  subqueries?: SubqueryAccess,
+  sources?: Map<string, string>
 ): IndexUse & { query: string; params: unknown[]; cap: number | null } {
   return {
     ...indexUse(collection, req.where ?? [], docFilters, undefined, null),
-    ...buildAggregateSql(database, collection, req, docFilters, subqueries, isAdmin),
+    ...buildAggregateSql(database, collection, req, docFilters, subqueries, isAdmin, sources),
   }
 }
 

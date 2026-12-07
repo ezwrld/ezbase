@@ -14,6 +14,7 @@ import { watchAuthSettings } from './auth-settings.js'
 import { storageRoutes } from './storage.js'
 import { backupRoutes } from './backups.js'
 import { analyticsMiddleware, analyticsRoutes, initAnalytics } from './analytics.js'
+import { initCold, watchCold } from './cold.js'
 
 const { basePath } = getPublicUrl()
 const app = basePath ? new Hono().basePath(basePath) : new Hono()
@@ -82,6 +83,8 @@ await loadIndexes()
 watchIndexes()
 watchAuthSettings(() => rebuildAuth())
 await Promise.all([init(), initPubSub(), initAuth(), initAnalytics()])
+await initCold()
+watchCold()
 
 console.log(`ezbase running on :${port}`)
 

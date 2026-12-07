@@ -13,6 +13,7 @@ import { getRules, isRulesReadonly, writeRules, validateRules, type RulesFile } 
 import { getAuthFile, isAuthSettingsReadonly, validateAuthFile, writeAuthFile, type AuthFile } from './auth-settings.js'
 import { rebuildAuth } from './auth.js'
 import { generateId } from './id.js'
+import { coldBackupLines, coldEnabled, coldRowCount, takeCold } from './cold.js'
 
 const STORAGE_PATH = process.env.STORAGE_PATH || '/data/files'
 const BACKUP_PATH = process.env.BACKUP_PATH || `${STORAGE_PATH}/.backups`
@@ -147,9 +148,9 @@ function addBufferEntry(pack: tar.Pack, name: string, content: string) {
   })
 }
 
-async function streamCollectionJsonl(ws: fs.WriteStream, database: string, collection: string) {
+async function writeHotRows(ws: fs.WriteStream, tx: typeof sql, database: string, collection: string) {
   const table = qualifiedTable(database, collection)
-  const cursor = sql`SELECT id, data, created_at, updated_at FROM ${table}`.cursor(1000)
+  const cursor = tx`SELECT id, data, created_at, updated_at FROM ${table}`.cursor(1000)
   for await (const rows of cursor) {
     for (const row of rows) {
       const line = JSON.stringify({
@@ -161,6 +162,15 @@ async function streamCollectionJsonl(ws: fs.WriteStream, database: string, colle
       await write(ws, line + '\n')
     }
   }
+}
+
+async function streamCollectionJsonl(ws: fs.WriteStream, database: string, collection: string) {
+  if (!coldEnabled(database, collection)) return writeHotRows(ws, sql, database, collection)
+  // Hot and cold rows in one snapshot, so a row moving between them is written exactly once.
+  await sql.begin('isolation level repeatable read', async (trx) => {
+    await writeHotRows(ws, trx as unknown as typeof sql, database, collection)
+    for await (const line of coldBackupLines(trx, database, collection)) await write(ws, line + '\n')
+  })
 }
 
 async function streamAuthTableJsonl(ws: fs.WriteStream, table: string) {
@@ -214,7 +224,7 @@ export async function createBackup(opts: { type?: BackupType; database?: string;
             SELECT COUNT(*)::int AS count, COALESCE(SUM(pg_column_size(data)), 0)::bigint AS size
             FROM ${table}
           `
-          colStats[col] = { docCount: rows[0].count, sizeBytes: Number(rows[0].size) }
+          colStats[col] = { docCount: rows[0].count + (await coldRowCount(db, col)), sizeBytes: Number(rows[0].size) }
         } catch {
           // Collection doesn't exist (scoped backup of unknown collection)
         }
@@ -463,6 +473,22 @@ async function* lines(stream: NodeJS.ReadableStream): AsyncGenerator<string> {
 
 type Conflict = 'replace' | 'skip' | 'error'
 
+/**
+ * Restored rows that are new to the hot table but already cold: replace takes the archive's
+ * copy and drops the cold one, skip keeps the cold one, error fails the restore.
+ */
+async function settleColdConflicts(trx: any, database: string, collection: string, inserted: string[], conflict: Conflict): Promise<number> {
+  if (!inserted.length || !coldEnabled(database, collection)) return 0
+  const cold = await takeCold(trx, database, collection, inserted, conflict === 'replace' ? 'remove' : 'peek')
+  if (!cold.length) return 0
+  if (conflict === 'error') throw new Error(`Document ${cold[0].id} already exists in ${database}/${collection}`)
+  if (conflict === 'skip') {
+    await trx.unsafe(`DELETE FROM ${qualifiedTableName(database, collection)} WHERE id = ANY($1::text[])`, [cold.map((row) => row.id)])
+    return cold.length
+  }
+  return 0
+}
+
 const CONFLICT_CLAUSE: Record<Conflict, string> = {
   replace: 'ON CONFLICT (id) DO UPDATE SET data = EXCLUDED.data, created_at = EXCLUDED.created_at, updated_at = EXCLUDED.updated_at',
   skip: 'ON CONFLICT (id) DO NOTHING',
@@ -489,9 +515,10 @@ async function insertDocBatch(
     .join(', ')
   const query =
     `INSERT INTO ${qualifiedTableName(database, collection)} (id, data, created_at, updated_at) ` +
-    `VALUES ${values} ${CONFLICT_CLAUSE[conflict]} RETURNING id`
+    `VALUES ${values} ${CONFLICT_CLAUSE[conflict]} RETURNING id, (xmax = 0) AS is_new`
   const rows = await trx.unsafe(query, params as any[])
-  return rows.length
+  const skipped = await settleColdConflicts(trx, database, collection, rows.filter((row: any) => row.is_new).map((row: any) => row.id), conflict)
+  return rows.length - skipped
 }
 
 function normalizeCollectionTarget(target: string): { database: string; collection: string } {
