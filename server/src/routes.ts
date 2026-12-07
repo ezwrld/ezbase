@@ -276,6 +276,7 @@ function streamJsonArray(batches: Batches, onDone: (ms: number) => void): Readab
 
 // Aggregates scan every matching row; cap them so one cannot monopolize the database.
 const AGGREGATE_TIMEOUT_MS = 15000
+const COLD_BLOCK_MS = 100
 
 /** Read access for each collection an `in` subquery reads, checked like a direct read. */
 async function resolveSubqueries(
@@ -666,11 +667,13 @@ function collectionRoutes(getDatabase: (c: Context) => string) {
       const target = { database, collection, index, unserved }
       let rows: any[]
       if (scopes.length) {
+        ;(c.env as { timeout?: (req: Request, seconds: number) => void } | undefined)?.timeout?.(c.req.raw, 0)
         const t0 = performance.now()
         const result = await coldQuery(database, scopes, {
           build,
-          run: async (tx, q, p) => {
-            await tx.unsafe(`SET LOCAL statement_timeout = ${AGGREGATE_TIMEOUT_MS}`)
+          run: async (tx, q, p, coldBlocks) => {
+            // Cold rows are parsed by the aggregate itself, about 40ms per block.
+            await tx.unsafe(`SET LOCAL statement_timeout = ${AGGREGATE_TIMEOUT_MS + coldBlocks * COLD_BLOCK_MS}`)
             await explainInto(c, (eq, ep) => tx.unsafe(eq, ep as any[]), q, p)
             return tx.unsafe(q, p as any[])
           },

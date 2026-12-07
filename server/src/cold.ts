@@ -616,26 +616,72 @@ async function candidates(
   return tx.unsafe<{ id: string; rows: number }[]>(`SELECT id, rows FROM ${coldTable(database)} WHERE ${where} ORDER BY ${orderBy}`, params as any[])
 }
 
-const unionSource = (database: string, collection: string, temp: string) =>
-  `(SELECT id, data, created_at, updated_at FROM ${qualifiedTableName(database, collection)} UNION ALL SELECT id, data, created_at, updated_at FROM pg_temp.${temp}) AS docs`
+/** A temp table holding loaded cold rows as text, one row per block, parsed by the query that reads it. */
+const createTemp = (tx: Tx, name: string) => tx.unsafe(`CREATE TEMP TABLE ${name} (lines text STORAGE EXTERNAL) ON COMMIT DROP`)
 
-/** Loads blocks into a temp table, keeping only rows the scope's own conditions could select. */
-async function loadBlocks(tx: Tx, database: string, scopes: ColdScope[], blocks: { id: string }[], name: string, create = true): Promise<number> {
-  if (create) await tx.unsafe(`CREATE TEMP TABLE ${name} (id text, data jsonb, created_at bigint, updated_at bigint) ON COMMIT DROP`)
-  const params: unknown[] = [null]
-  let filter = ''
-  if (scopes.length === 1) {
-    const simple = scopes[0].wheres.filter(([, op, value]) => !(op === 'in' && isSubquery(value)))
-    const preds = wherePredicates(simple, scopes[0].filters, params, { database })
-    if (preds.length) filter = ` WHERE ${preds.join(' AND ')}`
+const tempRows = (temp: string) =>
+  `(SELECT j->>0 AS id, j->3 AS data, (j->>1)::bigint AS created_at, (j->>2)::bigint AS updated_at
+    FROM pg_temp.${temp}, string_to_table(${temp}.lines, E'\\n') AS line, LATERAL (SELECT line::jsonb AS j) parsed)`
+
+const unionSource = (database: string, collection: string, temp: string) =>
+  `(SELECT id, data, created_at, updated_at FROM ${qualifiedTableName(database, collection)} UNION ALL SELECT * FROM ${tempRows(temp)} AS cold) AS docs`
+
+const NEEDS_ESCAPE = /["\\\u0000-\u001f\ud800-\udfff]/
+
+/** `"field": "value"` exactly as Postgres writes it in jsonb text, or null when escaping could make it differ. */
+function needle(field: string, value: unknown): string | null {
+  if (typeof value !== 'string' || NEEDS_ESCAPE.test(field) || NEEDS_ESCAPE.test(value)) return null
+  return `"${field}": "${value}"`
+}
+
+/**
+ * A cheap test every line that can match the scope passes: created/updated bounds are exact,
+ * and a top-level string equality needs its `"field": "value"` text in the line. Postgres
+ * still applies every condition to the lines that pass.
+ */
+function lineFilter(scope: ColdScope): (line: string) => boolean {
+  const tests: ((line: string) => boolean)[] = []
+  const anyOf = (field: string, values: unknown[]) => {
+    const needles = values.map((value) => needle(field, value))
+    if (needles.length && needles.every((n) => n !== null)) tests.push((line) => needles.some((n) => line.includes(n!)))
   }
+  for (const [field, op, value] of scope.wheres) {
+    if (field === 'created' || field === 'updated') {
+      const n = typeof value === 'number' ? value : typeof value === 'string' && /^-?\d+$/.test(value) ? Number(value) : NaN
+      if (!Number.isSafeInteger(n) || !['<', '<=', '>', '>=', '=='].includes(op)) continue
+      const second = field === 'updated'
+      tests.push((line) => {
+        const idEnd = lineIdEnd(line)
+        const afterCreated = line.indexOf(',', idEnd + 1)
+        const t = second ? Number(line.slice(afterCreated + 1, line.indexOf(',', afterCreated + 1))) : Number(line.slice(idEnd + 1, afterCreated))
+        return op === '<' ? t < n : op === '<=' ? t <= n : op === '>' ? t > n : op === '>=' ? t >= n : t === n
+      })
+      continue
+    }
+    if (!FIELD_RE.test(field)) continue
+    if (op === '==') anyOf(field, [value])
+    else if (op === 'in' && Array.isArray(value)) anyOf(field, value)
+  }
+  for (const f of scope.filters ?? []) {
+    if (!FIELD_RE.test(f.field)) continue
+    if (f.values?.length) anyOf(f.field, f.values)
+    else if (!f.values && f.value !== null) anyOf(f.field, [f.value])
+  }
+  return (line) => tests.every((test) => test(line))
+}
+
+/** Loads blocks into a temp table, keeping only lines the scope's own conditions could select. */
+async function loadBlocks(tx: Tx, database: string, scopes: ColdScope[], blocks: { id: string }[], name: string, create = true): Promise<number> {
+  if (create) await createTemp(tx, name)
+  const keep = scopes.length === 1 ? lineFilter(scopes[0]) : () => true
   let rows = 0
   for (const { id } of blocks) {
     const [block] = await tx.unsafe<BlockRef[]>(`SELECT id, rows, checksum, payload FROM ${coldTable(database)} WHERE id = $1`, [id])
     if (!block) continue
-    params[0] = (await decode(block)).join('\n')
-    const inserted = await tx.unsafe(`INSERT INTO ${name} SELECT * FROM (${LINES_TO_ROWS}) docs${filter}`, params as any[])
-    rows += inserted.count
+    const lines = (await decode(block)).filter(keep)
+    if (!lines.length) continue
+    await tx.unsafe(`INSERT INTO ${name} VALUES ($1)`, [lines.join('\n')])
+    rows += lines.length
   }
   return rows
 }
@@ -654,7 +700,7 @@ export async function coldQuery<T>(
   opts: {
     page?: { order: ColdOrder; limit: number | null }
     build: (sources?: Map<string, string>) => { query: string; params: unknown[] }
-    run: (tx: Tx, query: string, params: unknown[]) => Promise<T>
+    run: (tx: Tx, query: string, params: unknown[], coldBlocks: number) => Promise<T>
   }
 ): Promise<{ result: T; cold: ColdInfo }> {
   const t0 = performance.now()
@@ -679,7 +725,7 @@ export async function coldQuery<T>(
       const group = groups.get(main)!
       const hotTable = qualifiedTableName(database, main)
       let { query, params } = opts.build()
-      let page = await opts.run(tx, query, params)
+      let page = await opts.run(tx, query, params, 0)
       let last = lastOf(page)
       let remaining: { id: string; rows: number }[] = await candidates(tx, database, group, {
         order: paged.order,
@@ -689,7 +735,7 @@ export async function coldQuery<T>(
       const temp = 'ezbase_cold_0'
       const source = unionSource(database, main, temp)
       const sources = new Map([[main, source]])
-      await tx.unsafe(`CREATE TEMP TABLE ${temp} (id text, data jsonb, created_at bigint, updated_at bigint) ON COMMIT DROP`)
+      await createTemp(tx, temp)
       let blocks = 0
       let rows = 0
       let chunk = 1
@@ -699,7 +745,7 @@ export async function coldQuery<T>(
         rows += await loadBlocks(tx, database, group, take, temp, false)
         blocks += take.length
         ;({ query, params } = opts.build(sources))
-        page = await opts.run(tx, query, params)
+        page = await opts.run(tx, query, params, blocks)
         last = lastOf(page)
         const rest = remaining.slice(take.length)
         if (!rest.length) break
@@ -720,7 +766,7 @@ export async function coldQuery<T>(
     }
     if (found.size === 0) {
       const { query, params } = opts.build()
-      return { result: await opts.run(tx, query, params), cold: info(0, 0) }
+      return { result: await opts.run(tx, query, params, 0), cold: info(0, 0) }
     }
     const sources = new Map<string, string>()
     let blocks = 0
@@ -734,7 +780,7 @@ export async function coldQuery<T>(
     }
     const loaded = info(blocks, rows)
     const { query, params } = opts.build(sources)
-    return { result: await opts.run(tx, query, params), cold: loaded }
+    return { result: await opts.run(tx, query, params, blocks), cold: loaded }
   }) as Promise<{ result: T; cold: ColdInfo }>
 }
 
@@ -766,7 +812,7 @@ export async function deleteColdWhere(
   const params: unknown[] = []
   const preds = predicates(sources, params)
   const matched = await tx.unsafe<{ id: string }[]>(
-    `SELECT id FROM pg_temp.${mainTemp} AS docs WHERE ${preds.length ? preds.join(' AND ') : 'true'}`,
+    `SELECT id FROM ${tempRows(mainTemp)} AS docs WHERE ${preds.length ? preds.join(' AND ') : 'true'}`,
     params as any[]
   )
   const removed = await takeCold(tx, database, collection, matched.map((row) => row.id), 'remove')
