@@ -204,9 +204,8 @@ async function ensureColdTable(database: string) {
       archived_at BIGINT NOT NULL
     )`)
   await sql.unsafe(`ALTER TABLE ${table} ALTER COLUMN payload SET STORAGE EXTERNAL, ALTER COLUMN ids SET STORAGE EXTERNAL`)
-  await sql.unsafe(`CREATE INDEX IF NOT EXISTS "_ezbase_cold_collection" ON ${table} (collection, created_max)`)
-  await sql.unsafe(`CREATE INDEX IF NOT EXISTS "_ezbase_cold_ids" ON ${table} USING gin (ids)`)
-  await sql.unsafe(`CREATE INDEX IF NOT EXISTS "_ezbase_cold_keys" ON ${table} USING gin (keys)`)
+  await sql.unsafe(`CREATE INDEX IF NOT EXISTS "_ezbase_cold_ids" ON ${table} USING gin (ids) WITH (fastupdate = off)`)
+  await sql.unsafe(`CREATE INDEX IF NOT EXISTS "_ezbase_cold_keys" ON ${table} USING gin (keys) WITH (fastupdate = off)`)
   ensuredTables.add(database)
 }
 
@@ -293,9 +292,9 @@ async function blockKeys(tx: Tx, database: string, collection: string, ids: stri
     ), counts AS (
       SELECT field, count(DISTINCT value) <= $2 OR field = ANY($3::text[]) AS listed FROM vals GROUP BY field
     )
-    SELECT DISTINCT ${h(`v.field || E'\\x1f' || v.value`)}::text AS key FROM vals v JOIN counts c USING (field) WHERE c.listed
+    SELECT DISTINCT ${h(`$4 || E'\\x1d' || v.field || E'\\x1f' || v.value`)}::text AS key FROM vals v JOIN counts c USING (field) WHERE c.listed
     UNION
-    SELECT ${h(`E'\\x1e' || field`)}::text FROM counts WHERE NOT listed`, [ids, FEW_VALUES, keyFields(collection)])
+    SELECT ${h(`$4 || E'\\x1d' || E'\\x1e' || field`)}::text FROM counts WHERE NOT listed`, [ids, FEW_VALUES, keyFields(collection), collection])
   return rows.map((row) => row.key)
 }
 
@@ -368,7 +367,7 @@ async function archiveBlock(
     await tx.unsafe(
       `INSERT INTO ${coldTable(database)}
          (collection, rows, raw_bytes, created_min, created_max, updated_min, updated_max, ids, keys, bounds, checksum, payload, archived_at)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, ARRAY(SELECT ${h('x')} FROM unnest($8::text[]) x), $9::bigint[], $10::jsonb, $11, $12, $13)`,
+       VALUES ($1, $2, $3, $4, $5, $6, $7, ARRAY(SELECT ${h(`$1 || E'\\x1d' || x`)} FROM unnest($8::text[]) x), $9::bigint[], $10::jsonb, $11, $12, $13)`,
       [
         collection,
         lines.length,
@@ -393,8 +392,19 @@ async function archiveBlock(
 
 type BlockRef = { id: string; rows: number; checksum: string; payload: Buffer }
 
+/**
+ * Block lookups by key or id go through the GIN indexes. With few blocks the planner picks a
+ * sequential scan, which detoasts every block's key list, a cost it does not count.
+ */
+async function viaIndex<T extends readonly any[]>(tx: Tx, query: string, params: unknown[]): Promise<T> {
+  await tx.unsafe('SET LOCAL enable_seqscan = off')
+  const rows = await tx.unsafe(query, params as any[])
+  await tx.unsafe('SET LOCAL enable_seqscan TO DEFAULT')
+  return rows as unknown as T
+}
+
 /** Rewrites a block without some of its lines, or deletes it when none remain. */
-async function rewriteBlock(tx: Tx, database: string, block: BlockRef, keep: string[]) {
+async function rewriteBlock(tx: Tx, database: string, collection: string, block: BlockRef, keep: string[]) {
   if (!keep.length) {
     await tx.unsafe(`DELETE FROM ${coldTable(database)} WHERE id = $1`, [block.id])
     return
@@ -403,8 +413,8 @@ async function rewriteBlock(tx: Tx, database: string, block: BlockRef, keep: str
   const { payload, checksum } = await compress(rawBuf)
   await tx.unsafe(
     `UPDATE ${coldTable(database)} SET rows = $2, raw_bytes = $3, checksum = $4, payload = $5,
-       ids = ARRAY(SELECT ${h('x')} FROM unnest($6::text[]) x) WHERE id = $1`,
-    [block.id, keep.length, rawBuf.length, checksum.toString(), payload, keep.map(lineId)] as any[]
+       ids = ARRAY(SELECT ${h(`$7 || E'\\x1d' || x`)} FROM unnest($6::text[]) x) WHERE id = $1`,
+    [block.id, keep.length, rawBuf.length, checksum.toString(), payload, keep.map(lineId), collection] as any[]
   )
 }
 
@@ -420,9 +430,10 @@ export async function takeCold(
   mode: 'thaw' | 'remove' | 'peek'
 ): Promise<ColdRow[]> {
   if (!ids.length || !(await hasColdTable(database))) return []
-  const blocks = await tx.unsafe<BlockRef[]>(
+  const blocks = await viaIndex<BlockRef[]>(
+    tx,
     `SELECT id, rows, checksum, payload FROM ${coldTable(database)}
-     WHERE collection = $1 AND ids && ARRAY(SELECT ${h('x')} FROM unnest($2::text[]) x)
+     WHERE collection = $1 AND ids && ARRAY(SELECT ${h(`$1 || E'\\x1d' || x`)} FROM unnest($2::text[]) x)
      ORDER BY id ${mode === 'peek' ? '' : 'FOR UPDATE'}`,
     [collection, ids]
   )
@@ -443,7 +454,7 @@ export async function takeCold(
         [take.join('\n')]
       )
     }
-    await rewriteBlock(tx, database, block, keep)
+    await rewriteBlock(tx, database, collection, block, keep)
     adjustTotals(database, collection, keep.length ? 0 : -1, -take.length)
   }
   return found
@@ -528,9 +539,9 @@ function prune(scope: ColdScope, params: unknown[]): string[] {
     const f = `$${params.length}::text`
     const hashes = values.map((value) => {
       params.push(value)
-      return h(`${f} || E'\\x1f' || $${params.length}::text`)
+      return h(`$1::text || E'\\x1d' || ${f} || E'\\x1f' || $${params.length}::text`)
     })
-    preds.push(`keys && ARRAY[${[...hashes, h(`E'\\x1e' || ${f}`)].join(', ')}]`)
+    preds.push(`keys && ARRAY[${[...hashes, h(`$1::text || E'\\x1d' || E'\\x1e' || ${f}`)].join(', ')}]`)
   }
   for (const [field, op, value] of scope.wheres) {
     if (field === 'created' || field === 'updated') {
@@ -613,7 +624,7 @@ async function candidates(
   }
   if (opts.boundary) where += ` AND ${opts.boundary(params)}`
   const orderBy = blockOrder(opts.order, params)
-  return tx.unsafe<{ id: string; rows: number }[]>(`SELECT id, rows FROM ${coldTable(database)} WHERE ${where} ORDER BY ${orderBy}`, params as any[])
+  return viaIndex<{ id: string; rows: number }[]>(tx, `SELECT id, rows FROM ${coldTable(database)} WHERE ${where} ORDER BY ${orderBy}`, params)
 }
 
 /** A temp table holding loaded cold rows as text, one row per block, parsed by the query that reads it. */
