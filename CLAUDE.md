@@ -29,6 +29,7 @@ Detailed specs and plans live in `docs/`:
 - **Real-time** — SSE subscriptions at collection, document, and query level
 - **Query filtering** — `where` (`== != < > <= >= in`, dotted nested paths, `in` arrays or same-database subqueries), `orderBy`, `order`, `limit`
 - **Declared indexes** — `/data/indexes.json` (`collections.<name>.indexes: [{ equals, orderedBy }]`) is the only source of indexes: when present, ezbase builds declared ones concurrently and drops every other non-unique index on `col_*` tables; without it, existing indexes are left alone. Queries never run DDL. Every list/aggregate response carries `X-Ezbase-Index` (declared entry or the one to add) and `Server-Timing`; undeclared queries are recorded with count + total ms in `_ezbase_unserved` (14 days); admin `X-Ezbase-Explain: 1` / SDK `.explain()` adds the real plan; `GET /api/indexes` status; `GET /api/indexes/suggested` a complete starting file
+- **Cold storage** — `/data/cold.json` (`collections.<name>.afterDays`) packs rows created and last updated more than N days ago into zstd blocks (~4,096 rows) in `db_*._ezbase_cold`, one transaction per block. Reads stay exact through the same API: one repeatable-read snapshot, blocks pruned by created/updated range, listed string values of declared `equals` fields, and declared `orderedBy` bounds, loaded as text into a temp table and unioned with the hot table. Writes to a cold row bring it back hot first. Undeclared collections are brought back hot; without the file nothing moves. Needs a declared `{ orderedBy: "created" }`. Backups write cold rows as ordinary documents. Console shows hot/cold rows and disk on the Documents tab
 - **Aggregation** — `POST .../aggregate`: `groupBy` + `count`/`countDistinct`/`sum`/`avg`/`min`/`max`, `having`, ordering; runs in Postgres under a 15s statement timeout
 - **Multi-database** — multiple isolated databases per instance, each a Postgres schema (`db_*`), created on an admin's first write
 - **Per-collection tables** — each collection gets its own `col_<name>` Postgres table with only a primary key; declared indexes are btrees on its JSON expressions
@@ -84,6 +85,7 @@ Verify: `curl http://localhost:7003/api/health`
 | `server/src/routes.ts` | CRUD, SSE |
 | `server/src/indexes.ts` | indexes.json load/watch/sync (build declared, drop the rest), query-shape matching for `X-Ezbase-Index`, unserved-query recording, `/api/indexes` status + suggested file |
 | `server/src/query.ts` | Query + aggregate SQL, `in` subqueries |
+| `server/src/cold.ts` | Cold storage: cold.json load/watch, archiver and restorer, block format, cold-aware reads (`coldQuery`, `readDoc`), cold rows in writes, backups, status |
 | `server/src/shapes.ts` | Collection shape analysis: sampled field walk in Postgres, issues, cleanup scripts, derived TypeScript |
 | `server/src/auth.ts` | BetterAuth instance + `/me` + user management + auth settings |
 | `server/src/auth-settings.ts` | `/data/auth.json` — public URL + OAuth providers (console) |
@@ -112,6 +114,9 @@ Legacy routes (`/api/collections/...`) target the `default` database. Named data
 | POST | `/collections/:col/aggregate` | Group + summarize documents (read permission, default db) |
 | GET | `/collections/:col/shapes` | Fields, types, values, distinct shapes, issues + cleanup scripts, derived TypeScript (admin, `?by=field`) |
 | GET | `/collections/:col/indexes` | Every index on the collection: kind, fields, size, reads; declared entries; undeclared query shapes by total time (admin) |
+| GET | `/cold` | cold.json + every declared or cold-holding collection: hot/cold rows and bytes, state (admin) |
+| PUT | `/cold` | Replace cold.json; `{ "collections": {} }` brings every row back hot (admin, 409 if read-only) |
+| PUT | `/cold/collections/:col` | `{ "afterDays": n }` or `{ "afterDays": null }` (back hot) (admin) |
 | GET | `/indexes/suggested` | A complete indexes.json to start from (admin) |
 | PUT | `/indexes/collections/:col` | Replace one collection's declared indexes in indexes.json (admin, 409 if read-only) |
 | GET | `/collections/:col/:id` | Get document (default db) |
@@ -168,7 +173,7 @@ Legacy routes (`/api/collections/...`) target the `default` database. Named data
 Collection and database names keep their case (`bookingFormVisits`). Hand-built SQL must name tables and schemas through `qualifiedTableName` / `schemaName` (quoted) or `qualifiedTable` (postgres.js helper); never interpolate `db_${database}.col_${collection}` yourself. CI fails on that pattern.
 
 
-Each database is a Postgres schema (`db_<name>`). Per-collection tables within each schema: `db_<name>.col_<col>(id TEXT PK, data JSONB, created_at BIGINT, updated_at BIGINT)` with only a primary key; every other index comes from `indexes.json` (btrees on `data->'field'` expressions, or `created_at`/`updated_at`). Auth managed by BetterAuth in the `public` schema (`user`, `session`, `account`, `verification` tables), shared across all databases. Users have `role` (TEXT, default `"user"`) and `claims` (TEXT, default `"{}"` — serialized JSON) columns.
+Each database is a Postgres schema (`db_<name>`), holding `_ezbase_cold` once a collection in it has cold rows. Per-collection tables within each schema: `db_<name>.col_<col>(id TEXT PK, data JSONB, created_at BIGINT, updated_at BIGINT)` with only a primary key; every other index comes from `indexes.json` (btrees on `data->'field'` expressions, or `created_at`/`updated_at`). Auth managed by BetterAuth in the `public` schema (`user`, `session`, `account`, `verification` tables), shared across all databases. Users have `role` (TEXT, default `"user"`) and `claims` (TEXT, default `"{}"` — serialized JSON) columns.
 
 Collection permissions are defined in `/data/rules.json` (one file per instance, covers all databases). Format:
 

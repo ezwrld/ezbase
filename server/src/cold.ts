@@ -158,15 +158,18 @@ async function coldDatabases(): Promise<string[]> {
 async function refreshTotals() {
   const next = new Map<string, Totals>()
   for (const database of await coldDatabases()) {
-    const rows = await sql.unsafe<{ collection: string; blocks: string; rows: string; bytes: string; raw: string }[]>(
-      `SELECT collection, count(*) AS blocks, sum(rows) AS rows, sum(pg_column_size(payload)) AS bytes, sum(raw_bytes) AS raw
+    // Bytes are what a block costs on disk: payload, id and key lists, and its share of the GIN indexes by rows.
+    const rows = await sql.unsafe<{ collection: string; blocks: string; rows: string; bytes: string; raw: string; share: string }[]>(
+      `SELECT collection, count(*) AS blocks, sum(rows) AS rows, sum(raw_bytes) AS raw,
+              sum(pg_column_size(payload) + pg_column_size(ids) + pg_column_size(keys) + pg_column_size(bounds)) AS bytes,
+              pg_indexes_size(${`'${coldTable(database).replace(/'/g, "''")}'`}::regclass) * sum(rows) / greatest(sum(sum(rows)) OVER (), 1) AS share
        FROM ${coldTable(database)} GROUP BY collection`
     )
     for (const row of rows) {
       next.set(keyOf(database, row.collection), {
         blocks: Number(row.blocks),
         rows: Number(row.rows),
-        bytes: Number(row.bytes),
+        bytes: Math.round(Number(row.bytes) + Number(row.share)),
         rawBytes: Number(row.raw),
       })
     }

@@ -333,6 +333,48 @@ starting file plus the new entry.
 `where`/`orderBy` shape gets a line in `indexes.json`; run the query once with
 `.explain()` to confirm `declared` and `read` ≈ `returned`.
 
+### Cold storage
+
+`cold.json` (at `/data/cold.json`) names collections whose old rows move into
+compressed blocks inside Postgres. They stay readable through the same API:
+get by id, list/query with `where`/`orderBy`/`limit`/`offset`, aggregates,
+realtime. Cold reads are slower; hot reads and writes are not.
+
+```json
+{ "collections": { "market_quotes": { "afterDays": 30 } } }
+```
+
+- A row goes cold once it was created **and** last updated more than
+  `afterDays` ago. It applies to that collection in every database.
+- Packing a collection needs a declared `{ "orderedBy": "created" }` index
+  (`GET /api/cold` shows `waiting for index` until it exists).
+- Rows move a few thousand at a time, each block in one transaction (insert
+  the block, delete the hot rows), so a crash loses or duplicates nothing.
+- Updating, replacing, or deleting a cold row brings it back hot first.
+- Taking a collection out of the file (or `PUT /api/cold/collections/:col`
+  with `{ "afterDays": null }`) brings its rows back hot. `{ "collections": {} }`
+  brings every row back hot. Without a `cold.json`, nothing moves.
+- Backups include cold rows as ordinary documents; restoring one makes them
+  hot again until the restored instance's `cold.json` packs them.
+- Blocks list every value of the fields your `indexes.json` queries with
+  `equals`, so `where('gameId', '==', x)` reads only blocks that hold `x`, and
+  record the min/max of declared `orderedBy` fields, so an ordered read with a
+  limit stops at the blocks that can still change its page. A read that must
+  see every row (an aggregate over the whole collection) unpacks every block.
+- `Server-Timing` on a read of a collection with cold rows adds
+  `cold;dur=…;desc="N blocks, M rows"`.
+
+```bash
+curl -s -H "Authorization: Bearer $EZBASE_ADMIN_KEY" $EZBASE_URL/api/cold
+curl -X PUT -H "Authorization: Bearer $EZBASE_ADMIN_KEY" -H 'Content-Type: application/json' \
+  $EZBASE_URL/api/cold/collections/market_quotes -d '{"afterDays": 30}'
+```
+
+Deleting rows does not shrink Postgres' files: the space is reused by new rows,
+so the table stops growing. `REINDEX INDEX CONCURRENTLY` shrinks indexes online;
+only `VACUUM FULL` (which locks the table while it rewrites it) shrinks the
+table file itself.
+
 ### Aggregation
 
 `.aggregate()` groups and summarizes matching documents in Postgres and returns
@@ -1013,6 +1055,16 @@ Upload request: `POST` with `multipart/form-data`, field name `file`. Returns `F
 | GET | `/rules` | Get rules.json + readonly flag |
 | PUT | `/rules` | Replace entire rules.json (409 if readonly) |
 | PUT | `/rules/collections/:col` | Update single collection rule (409 if readonly) |
+
+### Cold storage (admin only)
+
+| Method | Path | Description |
+|--------|------|-------------|
+| GET | `/cold` | `cold.json`, writable flag, and every declared or cold-holding collection: hot rows/bytes, cold rows/blocks/bytes, state (`archiving`, `restoring`, `waiting for index`, `paused: disk full`) |
+| PUT | `/cold` | Replace `cold.json` (409 if read-only); `{ "collections": {} }` brings every row back hot |
+| PUT | `/cold/collections/:col` | `{ "afterDays": n }` or `{ "afterDays": null }` (back hot) |
+
+`GET /collections/:col/stats` on a collection with cold rows adds `hot`, `cold`, `afterDays`, `state`; `count` includes cold rows.
 
 ### Backups (admin only)
 
