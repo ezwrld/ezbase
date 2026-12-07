@@ -498,7 +498,7 @@ export async function readDoc(database: string, collection: string, id: string):
   })
 }
 
-export type ColdScope = { collection: string; wheres: WhereClause[]; filters?: AppliedFilter[] }
+export type ColdScope = { collection: string; wheres: WhereClause[]; filters?: AppliedFilter[]; main?: boolean }
 export type ColdOrder = { field: string; desc: boolean }
 export type ColdInfo = { blocks: number; rows: number; ms: number }
 
@@ -511,7 +511,7 @@ export function coldScopes(
   subqueries?: SubqueryAccess
 ): ColdScope[] {
   const scopes: ColdScope[] = []
-  if (coldEnabled(database, collection)) scopes.push({ collection, wheres, filters })
+  if (coldEnabled(database, collection)) scopes.push({ collection, wheres, filters, main: true })
   for (const [, op, value] of wheres) {
     if (op !== 'in' || !isSubquery(value)) continue
     const sub = parseSubquery(value)
@@ -662,7 +662,7 @@ export async function coldQuery<T>(
     const groups = new Map<string, ColdScope[]>()
     for (const scope of scopes) groups.set(scope.collection, [...(groups.get(scope.collection) ?? []), scope])
     const main = scopes[0].collection
-    const paged = opts.page?.limit != null && groups.has(main) ? opts.page : null
+    const paged = opts.page?.limit != null && scopes[0].main ? opts.page : null
     const found = new Map<string, { id: string; rows: number }[]>()
     for (const [collection, group] of groups) {
       if (collection === main && paged) continue
