@@ -361,6 +361,7 @@ realtime. Cold reads are slower; hot reads and writes are not.
   record the min/max of declared `orderedBy` fields, so an ordered read with a
   limit stops at the blocks that can still change its page. A read that must
   see every row (an aggregate over the whole collection) unpacks every block.
+- A read unpacks about 4,096 rows per block (~50 ms each). One read may unpack at most a quarter of the free disk; past that it returns 400 asking for a narrower `where`. Aggregates get 100 ms more timeout per cold block.
 - `Server-Timing` on a read of a collection with cold rows adds
   `cold;dur=…;desc="N blocks, M rows"`.
 
