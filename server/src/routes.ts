@@ -154,6 +154,12 @@ function reportCold(c: Context, target: QueryTarget, ms: number, cold: ColdInfo)
   recordUnserved(target.database, target.collection, target.unserved, ms)
 }
 
+/** How many rows of the full ordering a page reaches: its offset plus its limit. */
+function pageEnd(offset: string | undefined, limit: number): number {
+  const n = parseInt(offset || '0', 10)
+  return (n > 0 ? n : 0) + limit
+}
+
 /** The order a list query returns rows in, as cold storage needs it to skip blocks. */
 function listOrder(orderBy?: string, order?: string): ColdOrder {
   if (!orderBy) return { field: 'created', desc: true }
@@ -403,7 +409,11 @@ function collectionRoutes(getDatabase: (c: Context) => string) {
       const t0 = performance.now()
       const rows = scopes.length
         ? (await coldQuery(database, scopes, {
-            page: { order: listOrder(orderBy, order), limit: limitRows },
+            page: {
+              order: listOrder(orderBy, order),
+              limit: limitRows,
+              top: () => prepareQuery(database, collection, whereParam, orderBy, order, String(pageEnd(offsetParam, limitRows!)), docFilters, undefined, undefined, subqueries, true),
+            },
             build,
             run: (tx, q, p) => tx.unsafe(q, p as any[]),
           })).result
@@ -567,10 +577,12 @@ function collectionRoutes(getDatabase: (c: Context) => string) {
     let limitRows: number | null
     let build: (sources?: Map<string, string>) => ReturnType<typeof prepareQuery>
     let scopes: ReturnType<typeof coldScopes>
+    let subqueries: SubqueryAccess
     try {
       const wheres = parseWhere(c.req.query('where'))
       const resolved = await resolveSubqueries(c, database, wheres)
       if (!resolved.ok) return resolved.response
+      subqueries = resolved.subqueries
       const fields = parseFields(c.req.query('fields'))
       build = (sources) => prepareQuery(
         database,
@@ -611,8 +623,14 @@ function collectionRoutes(getDatabase: (c: Context) => string) {
     let rows: any[]
     if (scopes.length) {
       const t0 = performance.now()
+      // A cold read may unpack many blocks before it sends a byte; it keeps its connection past the idle limit.
+      ;(c.env as { timeout?: (req: Request, seconds: number) => void } | undefined)?.timeout?.(c.req.raw, 0)
       const result = await coldQuery(database, scopes, {
-        page: { order: listOrder(c.req.query('orderBy'), c.req.query('order')), limit: limitRows },
+        page: {
+          order: listOrder(c.req.query('orderBy'), c.req.query('order')),
+          limit: limitRows,
+          top: () => prepareQuery(database, collection, c.req.query('where'), c.req.query('orderBy'), c.req.query('order'), String(pageEnd(c.req.query('offset'), limitRows!)), docFilters, undefined, undefined, subqueries, true),
+        },
         build,
         run: async (tx, q, p) => {
           await explainInto(c, (eq, ep) => tx.unsafe(eq, ep as any[]), q, p)
