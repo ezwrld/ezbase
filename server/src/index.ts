@@ -14,7 +14,7 @@ import { watchAuthSettings } from './auth-settings.js'
 import { storageRoutes } from './storage.js'
 import { backupRoutes } from './backups.js'
 import { analyticsMiddleware, analyticsRoutes, initAnalytics } from './analytics.js'
-import { initCold, watchCold } from './cold.js'
+import { ColdReadTooLarge, initCold, watchCold } from './cold.js'
 
 const { basePath } = getPublicUrl()
 const app = basePath ? new Hono().basePath(basePath) : new Hono()
@@ -67,6 +67,7 @@ app.route('/api/db/:database', dbRoutes)
 app.route('/api', adminRoutes)
 
 app.onError((err, c) => {
+  if (err instanceof ColdReadTooLarge) return c.json({ error: err.message }, 400)
   console.error(err)
   return c.json({ error: 'Internal server error' }, 500)
 })

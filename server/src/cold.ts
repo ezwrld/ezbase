@@ -562,6 +562,17 @@ function prune(scope: ColdScope, params: unknown[]): string[] {
       else if (op === '==') preds.push(`${col}_min <= ${p} AND ${col}_max >= ${p}`)
       continue
     }
+    if (['<', '<=', '>', '>='].includes(op) && (typeof value === 'number' || typeof value === 'string')) {
+      // Blocks record min/max of declared orderedBy fields; a range can skip blocks entirely outside it.
+      params.push(field)
+      const f = `$${params.length}::text`
+      params.push(value)
+      const v = `to_jsonb($${params.length}::${typeof value === 'number' ? 'numeric' : 'text'})`
+      preds.push(op === '>' || op === '>='
+        ? `(NOT bounds ? ${f} OR (bounds->${f}->'max') >= ${v})`
+        : `(NOT bounds ? ${f} OR (bounds->${f}->'min') <= ${v})`)
+      continue
+    }
     if (!FIELD_RE.test(field)) continue
     if (op === '==' && typeof value === 'string') keyed(field, [value])
     else if (op === 'in' && Array.isArray(value)) {
@@ -633,7 +644,20 @@ async function candidates(
 }
 
 /** A temp table holding loaded cold rows as text, one row per block, parsed by the query that reads it. */
-const createTemp = (tx: Tx, name: string) => tx.unsafe(`CREATE TEMP TABLE ${name} (lines text STORAGE EXTERNAL) ON COMMIT DROP`)
+// lz4 keeps loaded blocks small on disk: a read over every block writes about a tenth of its raw text.
+const createTemp = (tx: Tx, name: string) => tx.unsafe(`CREATE TEMP TABLE ${name} (lines text COMPRESSION lz4) ON COMMIT DROP`)
+
+export class ColdReadTooLarge extends Error {}
+
+/** Raw text one read may load: a quarter of the free disk, so cold reads can never fill it. */
+function tempBudget(): { left: number } {
+  try {
+    const stat = fs.statfsSync(DATA_DIR)
+    return { left: (stat.bavail * stat.bsize) / 4 }
+  } catch {
+    return { left: Infinity }
+  }
+}
 
 const tempRows = (temp: string) =>
   `(SELECT j->>0 AS id, j->3 AS data, (j->>1)::bigint AS created_at, (j->>2)::bigint AS updated_at
@@ -687,7 +711,15 @@ function lineFilter(scope: ColdScope): (line: string) => boolean {
 }
 
 /** Loads blocks into a temp table, keeping only lines the scope's own conditions could select. */
-async function loadBlocks(tx: Tx, database: string, scopes: ColdScope[], blocks: { id: string }[], name: string, create = true): Promise<number> {
+async function loadBlocks(
+  tx: Tx,
+  database: string,
+  scopes: ColdScope[],
+  blocks: { id: string }[],
+  name: string,
+  budget: { left: number },
+  create = true
+): Promise<number> {
   if (create) await createTemp(tx, name)
   const keep = scopes.length === 1 ? lineFilter(scopes[0]) : () => true
   let rows = 0
@@ -696,7 +728,12 @@ async function loadBlocks(tx: Tx, database: string, scopes: ColdScope[], blocks:
     if (!block) continue
     const lines = (await decode(block)).filter(keep)
     if (!lines.length) continue
-    await tx.unsafe(`INSERT INTO ${name} VALUES ($1)`, [lines.join('\n')])
+    const text = lines.join('\n')
+    budget.left -= text.length
+    if (budget.left < 0) {
+      throw new ColdReadTooLarge('This read would unpack more cold rows than the disk has room for; narrow it with a created range or a declared equals field')
+    }
+    await tx.unsafe(`INSERT INTO ${name} VALUES ($1)`, [text])
     rows += lines.length
   }
   return rows
@@ -720,6 +757,7 @@ export async function coldQuery<T>(
   }
 ): Promise<{ result: T; cold: ColdInfo }> {
   const t0 = performance.now()
+  const budget = tempBudget()
   return sql.begin('isolation level repeatable read', async (tx) => {
     const groups = new Map<string, ColdScope[]>()
     for (const scope of scopes) groups.set(scope.collection, [...(groups.get(scope.collection) ?? []), scope])
@@ -769,7 +807,7 @@ export async function coldQuery<T>(
       while (remaining.length) {
         const take = remaining.slice(0, chunk)
         chunk *= 2
-        rows += await loadBlocks(tx, database, group, take, temp, false)
+        rows += await loadBlocks(tx, database, group, take, temp, budget, false)
         blocks += take.length
         ;({ query, params } = opts.build(sources))
         page = await opts.run(tx, query, params, blocks)
@@ -801,7 +839,7 @@ export async function coldQuery<T>(
     let n = 0
     for (const [collection, list] of found) {
       const name = `ezbase_cold_${n++}`
-      rows += await loadBlocks(tx, database, groups.get(collection)!, list, name)
+      rows += await loadBlocks(tx, database, groups.get(collection)!, list, name, budget)
       blocks += list.length
       sources.set(collection, unionSource(database, collection, name))
     }
@@ -831,7 +869,7 @@ export async function deleteColdWhere(
     const blocks = await candidates(tx, database, group)
     if (!blocks.length) continue
     const temp = `ezbase_cold_${n++}`
-    await loadBlocks(tx, database, name === collection ? [] : group, blocks, temp)
+    await loadBlocks(tx, database, name === collection ? [] : group, blocks, temp, tempBudget())
     sources.set(name, unionSource(database, name, temp))
     if (name === collection) mainTemp = temp
   }
