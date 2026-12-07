@@ -39,6 +39,7 @@ const PASS_EVERY_MS = 60 * 60_000
 // and no read that started before it is still running against the hot table alone.
 const GRACE_MS = 60_000
 const MIN_FREE_FRACTION = 0.1
+const REINDEX_FRACTION = 0.1
 const FIELD_RE = /^[a-zA-Z_][a-zA-Z0-9_]*$/
 const FEW_VALUES = 64
 
@@ -900,6 +901,7 @@ async function archive(database: string, collection: string, afterDays: number) 
   await ensureColdTable(database)
   const cutoff = Date.now() - afterDays * DAY_MS
   activity.set(key, { state: 'archiving', since: Date.now() })
+  const [{ rows: hotBefore }] = await sql<{ rows: number }[]>`SELECT greatest(reltuples, 0)::float8 AS rows FROM pg_class WHERE oid = ${qualifiedTableName(database, collection)}::regclass`
   let after: { created: string; id: string } | null = null
   let moved = 0
   try {
@@ -921,7 +923,40 @@ async function archive(database: string, collection: string, afterDays: number) 
     console.log(`ezbase: archived ${moved} rows of ${database}.${collection}`)
     await sql.unsafe(`VACUUM (ANALYZE) ${qualifiedTableName(database, collection)}`)
     await sql.unsafe(`ANALYZE ${coldTable(database)}`)
+    if (moved >= hotBefore * REINDEX_FRACTION) await reindex(database, collection)
   }
+}
+
+/**
+ * Rebuilds a collection's indexes after a pass took a large share of its rows. VACUUM only marks
+ * their entries free for reuse; REINDEX CONCURRENTLY writes compact copies and returns the space
+ * to the disk without blocking reads or writes.
+ */
+async function reindex(database: string, collection: string) {
+  const indexes = await sql<{ name: string; bytes: string }[]>`
+    SELECT c.relname AS name, pg_relation_size(c.oid) AS bytes
+    FROM pg_index i
+    JOIN pg_class c ON c.oid = i.indexrelid
+    JOIN pg_class t ON t.oid = i.indrelid
+    JOIN pg_namespace n ON n.oid = t.relnamespace
+    WHERE n.nspname = ${`db_${database}`} AND t.relname = ${`col_${collection}`} AND i.indisvalid
+    ORDER BY pg_relation_size(c.oid) DESC`
+  let before = 0
+  let after = 0
+  for (const { name, bytes } of indexes) {
+    const index = `${schemaName(database)}."${name}"`
+    try {
+      await sql.unsafe(`REINDEX INDEX CONCURRENTLY ${index}`)
+      const [row] = await sql<{ bytes: string }[]>`SELECT pg_relation_size(${index}::regclass) AS bytes`
+      before += Number(bytes)
+      after += Number(row.bytes)
+    } catch (error) {
+      console.error(`ezbase: rebuilding ${database}.${name} failed:`, error)
+      // A failed concurrent rebuild leaves an invalid copy that would only take space.
+      await sql.unsafe(`DROP INDEX CONCURRENTLY IF EXISTS ${schemaName(database)}."${name}_ccnew"`).catch(() => {})
+    }
+  }
+  if (before) console.log(`ezbase: rebuilt ${database}.${collection} indexes: ${before} → ${after} bytes`)
 }
 
 async function thaw(database: string, collection: string) {
