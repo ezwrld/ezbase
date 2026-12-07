@@ -488,7 +488,7 @@ async function thawBlock(database: string, collection: string): Promise<{ rows: 
 /** One document by id, hot first; a miss on a collection with cold rows looks in its blocks in one snapshot. */
 export async function readDoc(database: string, collection: string, id: string): Promise<Record<string, unknown> | null> {
   const hot = qualifiedTableName(database, collection)
-  const [row] = await sql.unsafe(`SELECT * FROM ${hot} WHERE id = $1`, [id])
+  const [row] = await sql.unsafe(`SELECT * FROM ${hot} WHERE id = $1`, [id], { prepare: true })
   if (row || !coldEnabled(database, collection) || !(await hasColdTable(database))) return row ?? null
   return sql.begin('isolation level repeatable read', async (tx) => {
     const [again] = await tx.unsafe(`SELECT * FROM ${hot} WHERE id = $1`, [id])
