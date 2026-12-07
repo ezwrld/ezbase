@@ -208,9 +208,20 @@ async function ensureColdTable(database: string) {
       archived_at BIGINT NOT NULL
     )`)
   await sql.unsafe(`ALTER TABLE ${table} ALTER COLUMN payload SET STORAGE EXTERNAL, ALTER COLUMN ids SET STORAGE EXTERNAL`)
-  await sql.unsafe(`CREATE INDEX IF NOT EXISTS "_ezbase_cold_ids" ON ${table} USING gin (ids) WITH (fastupdate = off)`)
-  await sql.unsafe(`CREATE INDEX IF NOT EXISTS "_ezbase_cold_keys" ON ${table} USING gin (keys) WITH (fastupdate = off)`)
+  // New blocks go to each GIN index's pending list and merge in bulk; placing every id hash
+  // straight into a large index costs a random page read per hash. Passes flush the lists when done.
+  for (const index of ['_ezbase_cold_ids', '_ezbase_cold_keys']) {
+    await sql.unsafe(`CREATE INDEX IF NOT EXISTS "${index}" ON ${table} USING gin (${index.slice(13)}) WITH (fastupdate = on)`)
+    await sql.unsafe(`ALTER INDEX ${schemaName(database)}."${index}" SET (fastupdate = on)`)
+  }
   ensuredTables.add(database)
+}
+
+/** Merges the GIN pending lists, so lookups between passes read only the indexes themselves. */
+async function flushColdIndexes(database: string) {
+  for (const index of ['_ezbase_cold_ids', '_ezbase_cold_keys']) {
+    await sql.unsafe(`SELECT gin_clean_pending_list('${schemaName(database).replace(/'/g, "''")}."${index}"'::regclass)`)
+  }
 }
 
 // ── Blocks ───────────────────────────────────────────────────────
@@ -969,6 +980,7 @@ async function archive(database: string, collection: string, afterDays: number) 
   }
   lastPass.set(key, Date.now())
   if (moved) {
+    await flushColdIndexes(database)
     console.log(`ezbase: archived ${moved} rows of ${database}.${collection}`)
     await sql.unsafe(`VACUUM (ANALYZE) ${qualifiedTableName(database, collection)}`)
     await sql.unsafe(`ANALYZE ${coldTable(database)}`)
@@ -1034,6 +1046,7 @@ async function thaw(database: string, collection: string) {
     if (activity.get(key)?.state === 'restoring') activity.delete(key)
   }
   if (moved) {
+    await flushColdIndexes(database)
     console.log(`ezbase: restored ${moved} cold rows of ${database}.${collection}`)
     await sql.unsafe(`ANALYZE ${qualifiedTableName(database, collection)}`)
   }
