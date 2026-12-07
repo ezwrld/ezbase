@@ -1,4 +1,5 @@
 import * as fs from 'node:fs'
+import { createHash } from 'node:crypto'
 import type postgres from 'postgres'
 import { jsonPath, qualifiedTableName, schemaName, sql, validateCollectionName, validateDatabaseName } from './db.js'
 import { getDeclaredIndexes } from './indexes.js'
@@ -298,19 +299,30 @@ function keyFields(collection: string): string[] {
  * wildcard hash for a field with too many values to list. A field absent from every row has
  * no key, since no row in the block can equal anything on it.
  */
-async function blockKeys(tx: Tx, database: string, collection: string, ids: string[]): Promise<string[]> {
-  const rows = await tx.unsafe<{ key: string }[]>(`
-    WITH vals AS (
-      SELECT e.key AS field, e.value #>> '{}' AS value
-      FROM ${qualifiedTableName(database, collection)} t, jsonb_each(t.data) e
-      WHERE t.id = ANY($1::text[]) AND jsonb_typeof(e.value) = 'string' AND e.key ~ '^[a-zA-Z_][a-zA-Z0-9_]*$'
-    ), counts AS (
-      SELECT field, count(DISTINCT value) <= $2 OR field = ANY($3::text[]) AS listed FROM vals GROUP BY field
-    )
-    SELECT DISTINCT ${h(`$4 || E'\\x1d' || v.field || E'\\x1f' || v.value`)}::text AS key FROM vals v JOIN counts c USING (field) WHERE c.listed
-    UNION
-    SELECT ${h(`$4 || E'\\x1d' || E'\\x1e' || field`)}::text FROM counts WHERE NOT listed`, [ids, FEW_VALUES, keyFields(collection), collection])
-  return rows.map((row) => row.key)
+function blockKeys(collection: string, lines: Line[]): string[] {
+  const values = new Map<string, Set<string>>()
+  for (const line of lines) {
+    const data = JSON.parse(line.data)
+    if (typeof data !== 'object' || data === null || Array.isArray(data)) continue
+    for (const [field, value] of Object.entries(data)) {
+      if (typeof value !== 'string' || !FIELD_RE.test(field)) continue
+      let set = values.get(field)
+      if (!set) values.set(field, (set = new Set()))
+      set.add(value)
+    }
+  }
+  const full = new Set(keyFields(collection))
+  const keys = new Set<string>()
+  for (const [field, set] of values) {
+    if (set.size <= FEW_VALUES || full.has(field)) for (const value of set) keys.add(hash64(`${collection}\x1d${field}\x1f${value}`))
+    else keys.add(hash64(`${collection}\x1d\x1e${field}`))
+  }
+  return [...keys]
+}
+
+/** The same 64-bit hash as h() computes in Postgres: the first 16 hex digits of md5, as a signed integer. */
+function hash64(text: string): string {
+  return BigInt.asIntN(64, BigInt(`0x${createHash('md5').update(text, 'utf8').digest('hex').slice(0, 16)}`)).toString()
 }
 
 async function blockBounds(tx: Tx, database: string, collection: string, ids: string[]): Promise<Record<string, unknown>> {
@@ -374,7 +386,7 @@ async function archiveBlock(
     const rawBuf = Buffer.from(lines.map(encodeLine).join('\n'))
     const { payload, checksum } = await compress(rawBuf)
     const ids = lines.map((line) => line.id)
-    const keys = await blockKeys(tx, database, collection, ids)
+    const keys = blockKeys(collection, lines)
     const bounds = await blockBounds(tx, database, collection, ids)
     const created = lines.map((line) => Number(line.created_at))
     const updated = lines.map((line) => Number(line.updated_at))
