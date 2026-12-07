@@ -412,6 +412,7 @@ function collectionRoutes(getDatabase: (c: Context) => string) {
             page: {
               order: listOrder(orderBy, order),
               limit: limitRows,
+              offset: pageEnd(offsetParam, 0),
               top: () => prepareQuery(database, collection, whereParam, orderBy, order, String(pageEnd(offsetParam, limitRows!)), docFilters, undefined, undefined, subqueries, true),
             },
             build,
@@ -629,6 +630,7 @@ function collectionRoutes(getDatabase: (c: Context) => string) {
         page: {
           order: listOrder(c.req.query('orderBy'), c.req.query('order')),
           limit: limitRows,
+          offset: pageEnd(c.req.query('offset'), 0),
           top: () => prepareQuery(database, collection, c.req.query('where'), c.req.query('orderBy'), c.req.query('order'), String(pageEnd(c.req.query('offset'), limitRows!)), docFilters, undefined, undefined, subqueries, true),
         },
         build,

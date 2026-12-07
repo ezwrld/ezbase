@@ -714,7 +714,7 @@ export async function coldQuery<T>(
   database: string,
   scopes: ColdScope[],
   opts: {
-    page?: { order: ColdOrder; limit: number | null; top: () => { query: string; params: unknown[] } }
+    page?: { order: ColdOrder; limit: number | null; offset: number; top: () => { query: string; params: unknown[] } }
     build: (sources?: Map<string, string>) => { query: string; params: unknown[] }
     run: (tx: Tx, query: string, params: unknown[], coldBlocks: number) => Promise<T>
   }
@@ -750,10 +750,16 @@ export async function coldQuery<T>(
       if (!remaining.length) return { result: page, cold: info(0, 0) }
       // No hot row past the hot query's first offset+limit can reach the page, so those rows are
       // copied once and each round below reads temp tables instead of scanning the hot table again.
+      // Without an offset they are the page just read, copied by id.
       const temp = 'ezbase_cold_0'
-      const top = paged.top()
       await tx.unsafe(`CREATE TEMP TABLE ezbase_hot (id text, data jsonb, created_at bigint, updated_at bigint) ON COMMIT DROP`)
-      await tx.unsafe(`INSERT INTO ezbase_hot SELECT id, data, created_at, updated_at FROM (${top.query}) top`, top.params as any[])
+      if (paged.offset === 0) {
+        const ids = (page as unknown as { id: string }[]).map((row) => row.id)
+        await tx.unsafe(`INSERT INTO ezbase_hot SELECT id, data, created_at, updated_at FROM ${hotTable} WHERE id = ANY($1::text[])`, [ids])
+      } else {
+        const top = paged.top()
+        await tx.unsafe(`INSERT INTO ezbase_hot SELECT id, data, created_at, updated_at FROM (${top.query}) top`, top.params as any[])
+      }
       const source = `(SELECT id, data, created_at, updated_at FROM pg_temp.ezbase_hot UNION ALL SELECT * FROM ${tempRows(temp)} AS cold) AS docs`
       const sources = new Map([[main, source]])
       await createTemp(tx, temp)
