@@ -28,10 +28,10 @@ API_MAX_MB=768
 LEADERS_MAX_MS=1000
 
 cleanup() {
-  [[ -n ${SAMPLER:-} ]] && kill "$SAMPLER" 2>/dev/null || true
+  if [[ -n ${SAMPLER:-} ]]; then kill "$SAMPLER" 2>/dev/null || true; fi
   docker rm -f "$NAME" >/dev/null 2>&1 || true
   docker volume rm "$VOLUME" >/dev/null 2>&1 || true
-  [[ -n ${TMP:-} ]] && rm -rf "$TMP"
+  if [[ -n ${TMP:-} ]]; then rm -rf "$TMP"; fi
 }
 cleanup
 TMP=$(mktemp -d)

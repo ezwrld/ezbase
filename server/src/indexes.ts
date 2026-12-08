@@ -156,7 +156,7 @@ async function syncStatistics(database: string, collection: string): Promise<boo
  * At the default target of 100, Aura's 114 KB games sampled 30,000 rows, 3.4 GB per object,
  * and the OOM killer ended it. A table with statistics objects gets the target that keeps
  * one object's rows under ANALYZE_SAMPLE_BYTES, on every column, index expression and object,
- * since the sample size is the largest of them. Small documents keep the default.
+ * since the sample size is the largest of them. Tables whose default sample fits keep the default.
  */
 const ANALYZE_SAMPLE_BYTES = 128 * 1024 * 1024
 const DEFAULT_TARGET = 100
@@ -168,9 +168,10 @@ async function sampleTarget(database: string, collection: string): Promise<numbe
   const [{ bytes }] = await sql.unsafe<{ bytes: number | null }[]>(
     `SELECT avg(octet_length(data::text))::float8 AS bytes FROM (SELECT data FROM ${table} TABLESAMPLE SYSTEM (${percent}) LIMIT 300) s`
   )
-  if (!bytes) return -1
-  const target = Math.max(1, Math.floor(ANALYZE_SAMPLE_BYTES / (300 * bytes)))
-  return target >= DEFAULT_TARGET ? -1 : target
+  // reltuples is -1 until the table is first analyzed: size it as a full sample.
+  const sampled = rows < 0 ? 300 * DEFAULT_TARGET : Math.min(rows, 300 * DEFAULT_TARGET)
+  if (!bytes || sampled * bytes <= ANALYZE_SAMPLE_BYTES) return -1
+  return Math.max(1, Math.floor(ANALYZE_SAMPLE_BYTES / (300 * bytes)))
 }
 
 async function setSampleTarget(database: string, collection: string, target: number) {
@@ -276,6 +277,11 @@ function apply(target?: { database: string; collection: string }) {
     }
   }).catch((error) => console.error('ezbase: applying indexes.json failed:', error))
   return chain
+}
+
+/** Re-applies indexes.json to one collection, e.g. after a restore filled it, so its statistics target fits its documents. */
+export function applyCollection(database: string, collection: string) {
+  return apply({ database, collection })
 }
 
 function setDeclared(next: { file: IndexesFile; present: boolean }) {
