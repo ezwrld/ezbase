@@ -188,6 +188,8 @@ async function refreshTotals() {
 
 export function forgetDatabase(database: string) {
   for (const key of [...totals.keys()]) if (key.startsWith(`${database}/`)) totals.delete(key)
+  ensuredTables.delete(database)
+  existingTables.delete(database)
 }
 
 const ensuredTables = new Set<string>()
@@ -213,11 +215,14 @@ async function ensureColdTable(database: string) {
       archived_at BIGINT NOT NULL
     )`)
   await sql.unsafe(`ALTER TABLE ${table} ALTER COLUMN payload SET STORAGE EXTERNAL, ALTER COLUMN ids SET STORAGE EXTERNAL`)
-  // New blocks go to each GIN index's pending list and merge in bulk; placing every id hash
-  // straight into a large index costs a random page read per hash. Passes flush the lists when done.
+  // New and rekeyed blocks go to each GIN index's pending list and merge in bulk; placing every
+  // id hash straight into a large index costs a random page read per hash. Passes flush the lists
+  // when done. Indexes created before this setting existed are switched once.
   for (const index of ['_ezbase_cold_ids', '_ezbase_cold_keys']) {
     await sql.unsafe(`CREATE INDEX IF NOT EXISTS "${index}" ON ${table} USING gin (${index.slice(13)}) WITH (fastupdate = on)`)
-    await sql.unsafe(`ALTER INDEX ${schemaName(database)}."${index}" SET (fastupdate = on)`)
+    const [row] = await sql<{ on: boolean }[]>`
+      SELECT coalesce('fastupdate=on' = ANY(reloptions), false) AS on FROM pg_class WHERE oid = ${`${schemaName(database)}."${index}"`}::regclass`
+    if (!row.on) await sql.unsafe(`ALTER INDEX ${schemaName(database)}."${index}" SET (fastupdate = on)`)
   }
   ensuredTables.add(database)
 }
@@ -718,10 +723,12 @@ function adjustTotals(database: string, collection: string, blocks: number, rows
   totals.set(key, t)
 }
 
+const existingTables = new Set<string>()
+
 async function hasColdTable(database: string): Promise<boolean> {
-  if (ensuredTables.has(database)) return true
+  if (ensuredTables.has(database) || existingTables.has(database)) return true
   const [row] = await sql<{ exists: boolean }[]>`SELECT to_regclass(${coldTable(database)}) IS NOT NULL AS exists`
-  if (row.exists) ensuredTables.add(database)
+  if (row.exists) existingTables.add(database)
   return row.exists
 }
 
