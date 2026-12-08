@@ -1061,7 +1061,7 @@ Upload request: `POST` with `multipart/form-data`, field name `file`. Returns `F
 
 | Method | Path | Description |
 |--------|------|-------------|
-| GET | `/cold` | `cold.json`, writable flag, and every declared or cold-holding collection: hot rows/bytes, cold rows/blocks/bytes, state (`archiving`, `restoring`, `waiting for index`, `paused: disk full`) |
+| GET | `/cold` | `cold.json`, writable flag, and every declared or cold-holding collection: hot rows/bytes, cold rows/blocks/bytes, state (`archiving`, `restoring`, `rekeying`, `waiting for index`, `paused: disk full`) |
 | PUT | `/cold` | Replace `cold.json` (409 if read-only); `{ "collections": {} }` brings every row back hot |
 | PUT | `/cold/collections/:col` | `{ "afterDays": n }` or `{ "afterDays": null }` (back hot) |
 

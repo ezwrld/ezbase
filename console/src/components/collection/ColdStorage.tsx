@@ -2,7 +2,7 @@ import { useCallback, useEffect, useState } from 'react'
 import { Loader2, Snowflake } from 'lucide-react'
 import { api, bytes, dbBase, num } from '@/lib/api'
 
-type State = 'archiving' | 'restoring' | 'waiting for index' | 'paused: disk full' | null
+type State = 'archiving' | 'restoring' | 'rekeying' | 'waiting for index' | 'paused: disk full' | null
 type Stats = {
   count: number
   hot?: { rows: number; bytes: number }
@@ -154,7 +154,7 @@ export function ColdStorage({ database, collection }: { database: string; collec
           </div>
         )}
         <div className="flex items-center gap-3">
-          {stats.state === 'archiving' || stats.state === 'restoring' ? (
+          {stats.state === 'archiving' || stats.state === 'restoring' || stats.state === 'rekeying' ? (
             <span className="flex items-center gap-1.5 text-sky-700">
               <Loader2 className="h-3 w-3 animate-spin" /> {stats.state}
             </span>
