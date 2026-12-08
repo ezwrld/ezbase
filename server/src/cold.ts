@@ -1,0 +1,1307 @@
+import * as fs from 'node:fs'
+import { createHash } from 'node:crypto'
+import type postgres from 'postgres'
+import { jsonPath, qualifiedTableName, schemaName, sql, validateCollectionName, validateDatabaseName } from './db.js'
+import { getDeclaredIndexes } from './indexes.js'
+import { isSubquery, parseSubquery, wherePredicates, type SubqueryAccess, type WhereClause } from './query.js'
+import type { AppliedFilter } from './rules.js'
+
+/**
+ * Cold storage. /data/cold.json names collections whose old rows are packed into
+ * zstd blocks inside Postgres (`db_<name>._ezbase_cold`), one block per few thousand
+ * rows, and stay readable through the same API:
+ *
+ *   { "collections": { "market_quotes": { "afterDays": 30 } } }
+ *
+ * A row goes cold once it was created and last updated more than afterDays ago.
+ * Moving rows is one transaction (insert the block, delete the hot rows), so a crash
+ * loses or duplicates nothing. Reads that might touch cold rows run in one
+ * repeatable-read snapshot: the hot query, then the blocks that could hold matches
+ * (pruned by time range, string values per field, and order-by bounds), loaded into
+ * a temp table and unioned with the hot table so Postgres filters, sorts, and
+ * aggregates exactly as before. Writing to a cold row brings it back hot first.
+ * Without cold.json nothing moves; with it, collections it does not name are
+ * brought back hot.
+ */
+
+export type ColdFile = { collections: Record<string, { afterDays: number }> }
+type Tx = postgres.TransactionSql<{}>
+
+const COLD_PATH = '/data/cold.json'
+const DATA_DIR = '/data'
+const DAY_MS = 86_400_000
+const BLOCK_ROWS = 4096
+const BLOCK_RAW_BYTES = 16 * 1024 * 1024
+const SELECT_ROWS = 512
+const ZSTD_LEVEL = 9
+const TICK_MS = 30_000
+const PASS_EVERY_MS = 60 * 60_000
+// A newly declared collection waits this long, so every process has reloaded cold.json
+// and no read that started before it is still running against the hot table alone.
+const GRACE_MS = 60_000
+const MIN_FREE_FRACTION = 0.1
+const REINDEX_FRACTION = 0.1
+const FIELD_RE = /^[a-zA-Z_][a-zA-Z0-9_]*$/
+const FEW_VALUES = 64
+
+let file: ColdFile = { collections: {} }
+let present = false
+
+type Totals = { blocks: number; rows: number; bytes: number; rawBytes: number }
+const totals = new Map<string, Totals>()
+const declaredSince = new Map<string, number>()
+const lastPass = new Map<string, number>()
+type Activity = { state: 'archiving' | 'restoring' | 'rekeying' | 'waiting for index' | 'paused: disk full'; since: number }
+const activity = new Map<string, Activity>()
+let chain: Promise<void> = Promise.resolve()
+
+const keyOf = (database: string, collection: string) => `${database}/${collection}`
+
+/** 64-bit hash of a text expression, computed by Postgres on both the write and the read side. */
+const h = (expr: string) => `('x' || substr(md5(${expr}), 1, 16))::bit(64)::bigint`
+
+function coldTable(database: string): string {
+  return `${schemaName(database)}."_ezbase_cold"`
+}
+
+// ── cold.json ────────────────────────────────────────────────────
+
+export function validateCold(value: unknown): string | null {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return 'cold.json must be an object'
+  if (Object.keys(value).some((key) => key !== 'collections')) return 'cold.json only takes "collections"'
+  const collections = (value as ColdFile).collections ?? {}
+  if (typeof collections !== 'object' || collections === null || Array.isArray(collections)) return '"collections" must be an object'
+  for (const [name, entry] of Object.entries(collections)) {
+    const err = validateCollectionName(name)
+    if (err) return `${name}: ${err}`
+    if (typeof entry !== 'object' || entry === null || Array.isArray(entry)) return `${name}: needs { "afterDays": n }`
+    if (Object.keys(entry).some((key) => key !== 'afterDays')) return `${name}: only takes "afterDays"`
+    const days = (entry as { afterDays: unknown }).afterDays
+    if (!Number.isInteger(days) || (days as number) < 1) return `${name}: "afterDays" must be a whole number of days, at least 1`
+  }
+  return null
+}
+
+function read(): { file: ColdFile; present: boolean } | null {
+  if (!fs.existsSync(COLD_PATH)) return { file: { collections: {} }, present: false }
+  const parsed = JSON.parse(fs.readFileSync(COLD_PATH, 'utf-8'))
+  const err = validateCold(parsed)
+  if (err) {
+    console.warn(`ezbase: cold.json ignored: ${err}`)
+    return null
+  }
+  return { file: { collections: parsed.collections ?? {} }, present: true }
+}
+
+function setFile(next: { file: ColdFile; present: boolean }) {
+  const now = Date.now()
+  for (const name of Object.keys(next.file.collections)) {
+    if (!next.present) continue
+    if (!present || !file.collections[name]) declaredSince.set(name, now)
+  }
+  for (const name of [...declaredSince.keys()]) {
+    if (!next.present || !next.file.collections[name]) declaredSince.delete(name)
+  }
+  file = next.file
+  present = next.present
+}
+
+export function getColdFile(): { file: ColdFile; present: boolean; writable: boolean } {
+  return { file, present, writable: coldWritable() }
+}
+
+function coldWritable(): boolean {
+  try {
+    fs.accessSync(fs.existsSync(COLD_PATH) ? COLD_PATH : DATA_DIR, fs.constants.W_OK)
+    return true
+  } catch {
+    return false
+  }
+}
+
+export function writeColdFile(next: ColdFile): ColdFile {
+  const err = validateCold(next)
+  if (err) throw new Error(err)
+  if (!coldWritable()) throw new Error('cold.json is read-only (mounted volume)')
+  fs.writeFileSync(COLD_PATH, JSON.stringify({ collections: next.collections ?? {} }, null, 2) + '\n')
+  setFile({ file: { collections: next.collections ?? {} }, present: true })
+  kick()
+  return file
+}
+
+export function writeColdCollection(collection: string, afterDays: number | null): ColdFile {
+  const err = validateCollectionName(collection)
+  if (err) throw new Error(err)
+  const collections = { ...file.collections }
+  if (afterDays === null) delete collections[collection]
+  else collections[collection] = { afterDays }
+  return writeColdFile({ collections })
+}
+
+// ── State ────────────────────────────────────────────────────────
+
+/**
+ * Whether reads and writes on this collection must account for cold rows: it is declared
+ * in cold.json, or it still holds blocks. Collections where this is false run exactly
+ * the code they ran before cold storage existed.
+ */
+export function coldEnabled(database: string, collection: string): boolean {
+  if (present && file.collections[collection]) return true
+  return (totals.get(keyOf(database, collection))?.blocks ?? 0) > 0
+}
+
+async function coldDatabases(): Promise<string[]> {
+  const rows = await sql<{ schema: string }[]>`
+    SELECT n.nspname AS schema FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+    WHERE c.relname = '_ezbase_cold' AND c.relkind = 'r' AND n.nspname LIKE 'db\\_%' ESCAPE '\\'`
+  return rows.map((row) => row.schema.slice(3)).filter((name) => !validateDatabaseName(name))
+}
+
+async function refreshTotals() {
+  const next = new Map<string, Totals>()
+  for (const database of await coldDatabases()) {
+    // Bytes are what a block costs on disk: payload, id and key lists, and its share of the GIN indexes by rows.
+    const rows = await sql.unsafe<{ collection: string; blocks: string; rows: string; bytes: string; raw: string; share: string }[]>(
+      `SELECT collection, count(*) AS blocks, sum(rows) AS rows, sum(raw_bytes) AS raw,
+              sum(pg_column_size(payload) + pg_column_size(ids) + pg_column_size(keys) + pg_column_size(bounds)) AS bytes,
+              pg_indexes_size(${`'${coldTable(database).replace(/'/g, "''")}'`}::regclass) * sum(rows) / greatest(sum(sum(rows)) OVER (), 1) AS share
+       FROM ${coldTable(database)} GROUP BY collection`
+    )
+    for (const row of rows) {
+      next.set(keyOf(database, row.collection), {
+        blocks: Number(row.blocks),
+        rows: Number(row.rows),
+        bytes: Math.round(Number(row.bytes) + Number(row.share)),
+        rawBytes: Number(row.raw),
+      })
+    }
+  }
+  // A process that just moved rows knows more than a snapshot taken before it did.
+  for (const [key, value] of totals) if (value.blocks > 0 && !next.has(key) && activity.has(key)) next.set(key, value)
+  totals.clear()
+  for (const [key, value] of next) totals.set(key, value)
+}
+
+export function forgetDatabase(database: string) {
+  for (const key of [...totals.keys()]) if (key.startsWith(`${database}/`)) totals.delete(key)
+}
+
+const ensuredTables = new Set<string>()
+
+async function ensureColdTable(database: string) {
+  if (ensuredTables.has(database)) return
+  const table = coldTable(database)
+  await sql.unsafe(`
+    CREATE TABLE IF NOT EXISTS ${table} (
+      id          BIGSERIAL PRIMARY KEY,
+      collection  TEXT NOT NULL,
+      rows        INT NOT NULL,
+      raw_bytes   BIGINT NOT NULL,
+      created_min BIGINT NOT NULL,
+      created_max BIGINT NOT NULL,
+      updated_min BIGINT NOT NULL,
+      updated_max BIGINT NOT NULL,
+      ids         BIGINT[] NOT NULL,
+      keys        BIGINT[] NOT NULL,
+      bounds      JSONB NOT NULL,
+      checksum    BIGINT NOT NULL,
+      payload     BYTEA NOT NULL,
+      archived_at BIGINT NOT NULL
+    )`)
+  await sql.unsafe(`ALTER TABLE ${table} ALTER COLUMN payload SET STORAGE EXTERNAL, ALTER COLUMN ids SET STORAGE EXTERNAL`)
+  // New blocks go to each GIN index's pending list and merge in bulk; placing every id hash
+  // straight into a large index costs a random page read per hash. Passes flush the lists when done.
+  for (const index of ['_ezbase_cold_ids', '_ezbase_cold_keys']) {
+    await sql.unsafe(`CREATE INDEX IF NOT EXISTS "${index}" ON ${table} USING gin (${index.slice(13)}) WITH (fastupdate = on)`)
+    await sql.unsafe(`ALTER INDEX ${schemaName(database)}."${index}" SET (fastupdate = on)`)
+  }
+  ensuredTables.add(database)
+}
+
+/** Merges the GIN pending lists, so lookups between passes read only the indexes themselves. */
+async function flushColdIndexes(database: string) {
+  for (const index of ['_ezbase_cold_ids', '_ezbase_cold_keys']) {
+    await sql.unsafe(`SELECT gin_clean_pending_list('${schemaName(database).replace(/'/g, "''")}."${index}"'::regclass)`)
+  }
+}
+
+// ── Blocks ───────────────────────────────────────────────────────
+
+/** One cold row: data is the jsonb text Postgres produced, so it goes back byte for byte. */
+type Line = { id: string; created_at: string | number; updated_at: string | number; data: string }
+
+const encodeLine = (row: Line) => `[${JSON.stringify(row.id)},${row.created_at},${row.updated_at},${row.data}]`
+
+/** Index just past the closing quote of the id that starts an encoded line. */
+function lineIdEnd(line: string): number {
+  let i = 2
+  while (i < line.length) {
+    const ch = line.charCodeAt(i)
+    if (ch === 92) i += 2
+    else if (ch === 34) return i + 1
+    else i++
+  }
+  return i
+}
+
+/** The id at the start of an encoded line, without parsing the document. */
+const lineId = (line: string): string => JSON.parse(line.slice(1, lineIdEnd(line)))
+
+export type ColdRow = { id: string; data: Record<string, unknown>; created_at: number; updated_at: number }
+
+function parseLine(line: string): ColdRow {
+  const [id, created, updated, data] = JSON.parse(line)
+  return { id, data, created_at: created, updated_at: updated }
+}
+
+async function compress(raw: Buffer): Promise<{ payload: Buffer; checksum: bigint }> {
+  const payload = await Bun.zstdCompress(raw, { level: ZSTD_LEVEL })
+  const back = await Bun.zstdDecompress(payload)
+  if (!back.equals(raw)) throw new Error('cold block failed its round trip')
+  return { payload, checksum: BigInt.asIntN(64, BigInt(Bun.hash.xxHash64(raw))) }
+}
+
+async function decode(block: { id: unknown; payload: Buffer; checksum: string | bigint; rows: number }): Promise<string[]> {
+  const raw = await Bun.zstdDecompress(block.payload)
+  if (BigInt.asIntN(64, BigInt(Bun.hash.xxHash64(raw))) !== BigInt(block.checksum)) {
+    throw new Error(`cold block ${block.id} is corrupt (checksum mismatch)`)
+  }
+  const lines = raw.toString('utf8').split('\n')
+  if (lines.length !== Number(block.rows)) throw new Error(`cold block ${block.id} holds ${lines.length} rows, expected ${block.rows}`)
+  return lines
+}
+
+/** Rows parsed out of encoded lines, as the SQL that inserts them hot or into a temp table. */
+const LINES_TO_ROWS = `SELECT j->>0 AS id, j->3 AS data, (j->>1)::bigint AS created_at, (j->>2)::bigint AS updated_at
+  FROM (SELECT line::jsonb AS j FROM string_to_table($1, E'\\n') AS line) lines`
+
+/**
+ * What a collection's blocks record, from its indexes.json entries:
+ * - every value of each declared equality field, and of any other field with few values;
+ * - every combination of values of each declared multi-field equality set (gameId + marketType);
+ * - min/max of each declared order-by field, and per value of a declared single equality field
+ *   with few values in the block (marketType = "runline" → its own lastUpdatedAt range).
+ * Blocks carry a hash of this spec; blocks keyed under an older spec are rekeyed in the background.
+ */
+type KeySpec = { fields: string[]; composites: string[][]; orders: string[]; valueOrders: [string, string][]; marker: (collection: string) => string }
+
+function keySpec(collection: string): KeySpec {
+  const fields = new Set<string>()
+  const composites = new Map<string, string[]>()
+  const orders = new Set<string>()
+  const valueOrders = new Map<string, [string, string]>()
+  for (const index of getDeclaredIndexes().collections[collection]?.indexes ?? []) {
+    const equals = (index.equals ?? []).filter((field) => FIELD_RE.test(field))
+    for (const field of equals) fields.add(field)
+    if (equals.length > 1 && equals.length === (index.equals ?? []).length) {
+      const set = [...new Set(equals)].sort()
+      if (set.length > 1) composites.set(set.join(','), set)
+    }
+    const order = index.orderedBy
+    if (order && order !== 'created' && order !== 'updated') {
+      orders.add(order)
+      if (equals.length === 1 && (index.equals ?? []).length === 1) valueOrders.set(`${equals[0]}|${order}`, [equals[0], order])
+    }
+  }
+  const spec = {
+    fields: [...fields].sort(),
+    composites: [...composites.values()].sort((a, b) => a.join().localeCompare(b.join())),
+    orders: [...orders].sort(),
+    valueOrders: [...valueOrders.values()].sort((a, b) => a.join().localeCompare(b.join())),
+  }
+  const fingerprint = JSON.stringify({ v: 2, few: FEW_VALUES, ...spec })
+  return { ...spec, marker: (c: string) => hash64(`${c}\x1b${fingerprint}`) }
+}
+
+const compositeKey = (collection: string, set: string[], values: string[]) => hash64(`${collection}\x1d\x1c${set.join('\x1c')}\x1f${values.join('\x1c')}`)
+const compositeMarker = (collection: string, set: string[]) => hash64(`${collection}\x1d\x1c${set.join('\x1c')}\x1e`)
+const valueOrderKey = (field: string, value: string, order: string) => `${order}|${field}=${value}`
+
+/**
+ * Keys a block answers equality with: one hash per distinct string value of every declared
+ * equality field and of every other field with few values, a wildcard hash for a field with
+ * too many values to list, one hash per combination for each declared multi-field set (plus a
+ * marker that the set is listed), and the spec marker. A field absent from every row has no
+ * key, since no row in the block can equal anything on it.
+ */
+function blockKeys(collection: string, lines: Line[]): string[] {
+  const spec = keySpec(collection)
+  const values = new Map<string, Set<string>>()
+  const keys = new Set<string>()
+  for (const line of lines) {
+    const data = JSON.parse(line.data)
+    if (typeof data !== 'object' || data === null || Array.isArray(data)) continue
+    for (const [field, value] of Object.entries(data)) {
+      if (typeof value !== 'string' || !FIELD_RE.test(field)) continue
+      let set = values.get(field)
+      if (!set) values.set(field, (set = new Set()))
+      set.add(value)
+    }
+    for (const set of spec.composites) {
+      const combo = set.map((field) => data[field])
+      if (combo.every((value) => typeof value === 'string')) keys.add(compositeKey(collection, set, combo as string[]))
+    }
+  }
+  const full = new Set(spec.fields)
+  for (const [field, set] of values) {
+    if (set.size <= FEW_VALUES || full.has(field)) for (const value of set) keys.add(hash64(`${collection}\x1d${field}\x1f${value}`))
+    else keys.add(hash64(`${collection}\x1d\x1e${field}`))
+  }
+  for (const set of spec.composites) keys.add(compositeMarker(collection, set))
+  keys.add(spec.marker(collection))
+  return [...keys]
+}
+
+/** The same 64-bit hash as h() computes in Postgres: the first 16 hex digits of md5, as a signed integer. */
+function hash64(text: string): string {
+  return BigInt.asIntN(64, BigInt(`0x${createHash('md5').update(text, 'utf8').digest('hex').slice(0, 16)}`)).toString()
+}
+
+const boundSql = (v: string) => `jsonb_build_object(
+      'min', (array_agg(${v} ORDER BY ${v} ASC) FILTER (WHERE ${v} IS NOT NULL))[1],
+      'max', (array_agg(${v} ORDER BY ${v} DESC) FILTER (WHERE ${v} IS NOT NULL))[1],
+      'nulls', coalesce(bool_or(${v} IS NULL), false))`
+
+/** Order-by bounds over the rows `rows` (SQL yielding a `data` column), computed by Postgres so jsonb ordering is its own. */
+async function blockBounds(tx: Tx, collection: string, rows: string, params: unknown[]): Promise<Record<string, unknown>> {
+  const spec = keySpec(collection)
+  const bounds: Record<string, unknown> = {}
+  if (spec.orders.length) {
+    const parts = spec.orders.map((field, i) => `'${field}', ${boundSql(`"v${i}"`)}`)
+    const columns = spec.orders.map((field, i) => `${jsonPath(field)} AS "v${i}"`)
+    const [row] = await tx.unsafe<{ bounds: Record<string, unknown> }[]>(
+      `SELECT jsonb_build_object(${parts.join(', ')}) AS bounds FROM (SELECT ${columns.join(', ')} FROM ${rows}) s`, params as any[])
+    Object.assign(bounds, row.bounds)
+  }
+  for (const [field, order] of spec.valueOrders) {
+    const groups = await tx.unsafe<{ value: string; bound: unknown }[]>(
+      `SELECT value, ${boundSql('v')} AS bound FROM (SELECT data->>'${field}' AS value, ${jsonPath(order)} AS v FROM ${rows}
+         WHERE jsonb_typeof(data->'${field}') = 'string') s GROUP BY value LIMIT ${FEW_VALUES + 1}`, params as any[])
+    if (groups.length > FEW_VALUES) continue
+    for (const { value, bound } of groups) bounds[valueOrderKey(field, value, order)] = bound
+  }
+  return bounds
+}
+
+/**
+ * Archives one block: locks the oldest eligible hot rows after `after`, packs them,
+ * inserts the block and deletes the rows in the same transaction.
+ */
+async function archiveBlock(
+  database: string,
+  collection: string,
+  cutoff: number,
+  after: { created: string; id: string } | null
+): Promise<{ rows: number; bytes: number; raw: number; last: { created: string; id: string } } | null> {
+  const hot = qualifiedTableName(database, collection)
+  return sql.begin(async (tx) => {
+    const lines: Line[] = []
+    let raw = 0
+    let cursor = after
+    while (lines.length < BLOCK_ROWS && raw < BLOCK_RAW_BYTES) {
+      const params: unknown[] = [cutoff, Math.min(SELECT_ROWS, BLOCK_ROWS - lines.length)]
+      let range = ''
+      if (cursor) {
+        params.push(cursor.created, cursor.id)
+        range = `AND created_at >= $3 AND (created_at > $3 OR id > $4)`
+      }
+      const batch = await tx.unsafe<Line[]>(
+        `SELECT id, data::text AS data, created_at, updated_at FROM ${hot}
+         WHERE created_at < $1 AND updated_at < $1 ${range}
+         ORDER BY created_at, id LIMIT $2 FOR UPDATE SKIP LOCKED`,
+        params as any[]
+      )
+      if (!batch.length) break
+      for (const row of batch) {
+        lines.push(row)
+        raw += row.data.length + row.id.length + 40
+      }
+      const last = batch[batch.length - 1]
+      cursor = { created: String(last.created_at), id: last.id }
+      if (batch.length < (params[1] as number)) break
+    }
+    if (!lines.length) return null
+
+    const rawBuf = Buffer.from(lines.map(encodeLine).join('\n'))
+    const { payload, checksum } = await compress(rawBuf)
+    const ids = lines.map((line) => line.id)
+    const keys = blockKeys(collection, lines)
+    const bounds = await blockBounds(tx, collection, `(SELECT data FROM ${hot} WHERE id = ANY($1::text[])) rows`, [ids])
+    const created = lines.map((line) => Number(line.created_at))
+    const updated = lines.map((line) => Number(line.updated_at))
+
+    await tx.unsafe(
+      `INSERT INTO ${coldTable(database)}
+         (collection, rows, raw_bytes, created_min, created_max, updated_min, updated_max, ids, keys, bounds, checksum, payload, archived_at)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, ARRAY(SELECT ${h(`$1 || E'\\x1d' || x`)} FROM unnest($8::text[]) x), $9::bigint[], $10::jsonb, $11, $12, $13)`,
+      [
+        collection,
+        lines.length,
+        rawBuf.length,
+        Math.min(...created),
+        Math.max(...created),
+        Math.min(...updated),
+        Math.max(...updated),
+        ids,
+        keys,
+        bounds,
+        checksum.toString(),
+        payload,
+        Date.now(),
+      ] as any[]
+    )
+    const deleted = await tx.unsafe(`DELETE FROM ${hot} WHERE id = ANY($1::text[])`, [ids])
+    if (deleted.count !== lines.length) throw new Error(`archiving ${database}.${collection}: deleted ${deleted.count} of ${lines.length} rows`)
+    return { rows: lines.length, bytes: payload.length, raw: rawBuf.length, last: cursor! }
+  })
+}
+
+type BlockRef = { id: string; rows: number; checksum: string; payload: Buffer }
+
+/**
+ * Block lookups by key or id go through the GIN indexes. With few blocks the planner picks a
+ * sequential scan, which detoasts every block's key list, a cost it does not count. JIT is off
+ * because the disabled scan's cost would otherwise trigger compiling a sub-millisecond query.
+ */
+async function viaIndex<T extends readonly any[]>(tx: Tx, query: string, params: unknown[]): Promise<T> {
+  await tx.unsafe('SET LOCAL enable_seqscan = off; SET LOCAL jit = off')
+  const rows = await tx.unsafe(query, params as any[])
+  await tx.unsafe('SET LOCAL enable_seqscan TO DEFAULT; SET LOCAL jit TO DEFAULT')
+  return rows as unknown as T
+}
+
+/** Rewrites a block without some of its lines, or deletes it when none remain. */
+async function rewriteBlock(tx: Tx, database: string, collection: string, block: BlockRef, keep: string[]) {
+  if (!keep.length) {
+    await tx.unsafe(`DELETE FROM ${coldTable(database)} WHERE id = $1`, [block.id])
+    return
+  }
+  const rawBuf = Buffer.from(keep.join('\n'))
+  const { payload, checksum } = await compress(rawBuf)
+  await tx.unsafe(
+    `UPDATE ${coldTable(database)} SET rows = $2, raw_bytes = $3, checksum = $4, payload = $5,
+       ids = ARRAY(SELECT ${h(`$7 || E'\\x1d' || x`)} FROM unnest($6::text[]) x) WHERE id = $1`,
+    [block.id, keep.length, rawBuf.length, checksum.toString(), payload, keep.map(lineId), collection] as any[]
+  )
+}
+
+/**
+ * Takes rows out of cold storage inside the caller's transaction. `thaw` puts them back in
+ * the hot table, `remove` drops them, `peek` only reports them. Returns the rows found.
+ */
+export async function takeCold(
+  tx: Tx,
+  database: string,
+  collection: string,
+  ids: string[],
+  mode: 'thaw' | 'remove' | 'peek'
+): Promise<ColdRow[]> {
+  if (!ids.length || !(await hasColdTable(database))) return []
+  const blocks = await viaIndex<BlockRef[]>(
+    tx,
+    `SELECT id, rows, checksum, payload FROM ${coldTable(database)}
+     WHERE collection = $1 AND ids && ARRAY(SELECT ${h(`$1 || E'\\x1d' || x`)} FROM unnest($2::text[]) x)
+     ORDER BY id ${mode === 'peek' ? '' : 'FOR UPDATE'}`,
+    [collection, ids]
+  )
+  const wanted = new Set(ids)
+  const found: ColdRow[] = []
+  for (const block of blocks) {
+    const lines = await decode(block)
+    const keep: string[] = []
+    const take: string[] = []
+    for (const line of lines) (wanted.has(lineId(line)) ? take : keep).push(line)
+    if (!take.length) continue
+    for (const line of take) found.push(parseLine(line))
+    if (mode === 'peek') continue
+    if (mode === 'thaw') {
+      await tx.unsafe(
+        `INSERT INTO ${qualifiedTableName(database, collection)} (id, data, created_at, updated_at)
+         ${LINES_TO_ROWS} ON CONFLICT (id) DO NOTHING`,
+        [take.join('\n')]
+      )
+    }
+    await rewriteBlock(tx, database, collection, block, keep)
+    adjustTotals(database, collection, keep.length ? 0 : -1, -take.length)
+  }
+  return found
+}
+
+function adjustTotals(database: string, collection: string, blocks: number, rows: number) {
+  const key = keyOf(database, collection)
+  const t = totals.get(key) ?? { blocks: 0, rows: 0, bytes: 0, rawBytes: 0 }
+  t.blocks = Math.max(0, t.blocks + blocks)
+  t.rows = Math.max(0, t.rows + rows)
+  totals.set(key, t)
+}
+
+async function hasColdTable(database: string): Promise<boolean> {
+  if (ensuredTables.has(database)) return true
+  const [row] = await sql<{ exists: boolean }[]>`SELECT to_regclass(${coldTable(database)}) IS NOT NULL AS exists`
+  if (row.exists) ensuredTables.add(database)
+  return row.exists
+}
+
+/** Brings one whole block back hot. */
+async function thawBlock(database: string, collection: string): Promise<{ rows: number; conflicts: number } | null> {
+  return sql.begin(async (tx) => {
+    const [block] = await tx.unsafe<BlockRef[]>(
+      `SELECT id, rows, checksum, payload FROM ${coldTable(database)} WHERE collection = $1 ORDER BY id LIMIT 1 FOR UPDATE SKIP LOCKED`,
+      [collection]
+    )
+    if (!block) return null
+    const lines = await decode(block)
+    const inserted = await tx.unsafe(
+      `INSERT INTO ${qualifiedTableName(database, collection)} (id, data, created_at, updated_at)
+       ${LINES_TO_ROWS} ON CONFLICT (id) DO NOTHING`,
+      [lines.join('\n')]
+    )
+    await tx.unsafe(`DELETE FROM ${coldTable(database)} WHERE id = $1`, [block.id])
+    return { rows: lines.length, conflicts: lines.length - inserted.count }
+  })
+}
+
+// ── Reads ────────────────────────────────────────────────────────
+
+/** One document by id, hot first; a miss on a collection with cold rows looks in its blocks in one snapshot. */
+export async function readDoc(database: string, collection: string, id: string): Promise<Record<string, unknown> | null> {
+  const hot = qualifiedTableName(database, collection)
+  const [row] = await sql.unsafe(`SELECT * FROM ${hot} WHERE id = $1`, [id], { prepare: true })
+  if (row || !coldEnabled(database, collection) || !(await hasColdTable(database))) return row ?? null
+  return sql.begin('isolation level repeatable read', async (tx) => {
+    const [again] = await tx.unsafe(`SELECT * FROM ${hot} WHERE id = $1`, [id])
+    if (again) return again
+    const [cold] = await takeCold(tx, database, collection, [id], 'peek')
+    return cold ?? null
+  })
+}
+
+export type ColdScope = { collection: string; wheres: WhereClause[]; filters?: AppliedFilter[]; main?: boolean }
+export type ColdOrder = { field: string; desc: boolean }
+export type ColdInfo = { blocks: number; rows: number; ms: number }
+
+/** The collections a query reads that hold or may hold cold rows: the queried one and any `in` subquery's. */
+export function coldScopes(
+  database: string,
+  collection: string,
+  wheres: WhereClause[],
+  filters: AppliedFilter[] | undefined,
+  subqueries?: SubqueryAccess
+): ColdScope[] {
+  const scopes: ColdScope[] = []
+  if (coldEnabled(database, collection)) scopes.push({ collection, wheres, filters, main: true })
+  for (const [, op, value] of wheres) {
+    if (op !== 'in' || !isSubquery(value)) continue
+    const sub = parseSubquery(value)
+    if (coldEnabled(database, sub.collection)) scopes.push({ collection: sub.collection, wheres: sub.where, filters: subqueries?.get(sub.collection)?.filters })
+  }
+  return scopes
+}
+
+/** SQL conditions on a block that hold whenever the block could contain a row matching the scope. */
+function prune(scope: ColdScope, params: unknown[]): string[] {
+  const preds: string[] = []
+  const keyed = (field: string, values: string[]) => {
+    params.push(field)
+    const f = `$${params.length}::text`
+    const hashes = values.map((value) => {
+      params.push(value)
+      return h(`$1::text || E'\\x1d' || ${f} || E'\\x1f' || $${params.length}::text`)
+    })
+    preds.push(`keys && ARRAY[${[...hashes, h(`$1::text || E'\\x1d' || E'\\x1e' || ${f}`)].join(', ')}]`)
+  }
+  for (const [field, op, value] of scope.wheres) {
+    if (field === 'created' || field === 'updated') {
+      const n = typeof value === 'number' ? value : typeof value === 'string' && /^-?\d+$/.test(value) ? Number(value) : NaN
+      if (!Number.isSafeInteger(n)) continue
+      params.push(n)
+      const p = `$${params.length}::bigint`
+      const col = field === 'created' ? 'created' : 'updated'
+      if (op === '>') preds.push(`${col}_max > ${p}`)
+      else if (op === '>=') preds.push(`${col}_max >= ${p}`)
+      else if (op === '<') preds.push(`${col}_min < ${p}`)
+      else if (op === '<=') preds.push(`${col}_min <= ${p}`)
+      else if (op === '==') preds.push(`${col}_min <= ${p} AND ${col}_max >= ${p}`)
+      continue
+    }
+    if (['<', '<=', '>', '>='].includes(op) && (typeof value === 'number' || typeof value === 'string')) {
+      // Blocks record min/max of declared orderedBy fields; a range can skip blocks entirely outside it.
+      params.push(field)
+      const f = `$${params.length}::text`
+      params.push(value)
+      const v = `to_jsonb($${params.length}::${typeof value === 'number' ? 'numeric' : 'text'})`
+      preds.push(op === '>' || op === '>='
+        ? `(NOT bounds ? ${f} OR (bounds->${f}->'max') >= ${v})`
+        : `(NOT bounds ? ${f} OR (bounds->${f}->'min') <= ${v})`)
+      continue
+    }
+    if (!FIELD_RE.test(field)) continue
+    if (op === '==' && typeof value === 'string') keyed(field, [value])
+    else if (op === 'in' && Array.isArray(value)) {
+      if (value.length === 0) preds.push('false')
+      else if (value.every((v) => typeof v === 'string')) keyed(field, value as string[])
+    }
+  }
+  for (const f of scope.filters ?? []) {
+    if (!FIELD_RE.test(f.field)) continue
+    if (f.values?.length) keyed(f.field, f.values)
+    else if (!f.values && f.value !== null) keyed(f.field, [f.value])
+  }
+  // A declared multi-field set the query pins down: the block must hold a row with that combination,
+  // unless it was keyed before the set was declared.
+  const pinned = equalityValues(scope)
+  for (const set of keySpec(scope.collection).composites) {
+    if (!set.every((field) => pinned.has(field))) continue
+    let combos: string[][] = [[]]
+    for (const field of set) combos = combos.flatMap((combo) => pinned.get(field)!.map((value) => [...combo, value]))
+    if (combos.length > 256) continue
+    const hashes = combos.map((combo) => {
+      params.push(compositeKey(scope.collection, set, combo))
+      return `$${params.length}::bigint`
+    })
+    params.push(compositeMarker(scope.collection, set))
+    preds.push(`(keys && ARRAY[${hashes.join(', ')}] OR NOT keys @> ARRAY[$${params.length}::bigint])`)
+  }
+  return preds
+}
+
+/** Top-level fields a scope pins to string values: `==` and `in` clauses and rule filters. */
+function equalityValues(scope: ColdScope): Map<string, string[]> {
+  const pinned = new Map<string, string[]>()
+  const pin = (field: string, values: string[]) => {
+    const prev = pinned.get(field)
+    pinned.set(field, prev ? prev.filter((value) => values.includes(value)) : values)
+  }
+  for (const [field, op, value] of scope.wheres) {
+    if (!FIELD_RE.test(field)) continue
+    if (op === '==' && typeof value === 'string') pin(field, [value])
+    else if (op === 'in' && Array.isArray(value) && value.length && value.every((v) => typeof v === 'string')) pin(field, value as string[])
+  }
+  for (const f of scope.filters ?? []) {
+    if (!FIELD_RE.test(f.field)) continue
+    if (f.values?.length) pin(f.field, f.values)
+    else if (!f.values && f.value !== null) pin(f.field, [f.value])
+  }
+  return pinned
+}
+
+/** The per-value bound key a block may hold for this scope's order: `lastUpdatedAt|marketType=runline`. */
+function valueBoundKey(scope: ColdScope, order: ColdOrder): string | null {
+  const pinned = equalityValues(scope)
+  for (const [field, orderField] of keySpec(scope.collection).valueOrders) {
+    const values = pinned.get(field)
+    if (orderField === order.field && values?.length === 1) return valueOrderKey(field, values[0], orderField)
+  }
+  return null
+}
+
+/**
+ * A block whose rows all sort after the last row of a full hot page cannot change that page.
+ * Ties are kept. Postgres puts missing values first in descending order and last in ascending.
+ */
+function boundaryPredicate(source: string, order: ColdOrder, lastId: string, params: unknown[], valueKey: string | null): string {
+  params.push(lastId)
+  const idParam = `$${params.length}`
+  const last = (expr: string) => `(SELECT ${expr} FROM ${source} WHERE id = ${idParam} LIMIT 1)`
+  if (order.field === 'created' || order.field === 'updated') {
+    const col = order.field === 'created' ? 'created_at' : 'updated_at'
+    return order.desc ? `${order.field}_max >= ${last(col)}` : `${order.field}_min <= ${last(col)}`
+  }
+  const b = boundExpr(order, params, valueKey)
+  const v = last(jsonPath(order.field))
+  return order.desc
+    ? `(${b} IS NULL OR (${b}->>'nulls')::boolean OR (${b}->'max') >= ${v})`
+    : `(${b} IS NULL OR ${v} IS NULL OR (${b}->'min') <= ${v})`
+}
+
+/** A block's bounds for the order field: its per-value bounds when it has them, else the block-wide ones. */
+function boundExpr(order: ColdOrder, params: unknown[], valueKey: string | null): string {
+  params.push(order.field)
+  const f = `bounds->$${params.length}::text`
+  if (!valueKey) return `(${f})`
+  params.push(valueKey)
+  return `coalesce(bounds->$${params.length}::text, ${f})`
+}
+
+/** Blocks in the order their rows can first appear in a query ordered by `order`. */
+function blockOrder(order: ColdOrder | undefined, params: unknown[], valueKey: string | null): string {
+  if (!order) return 'id'
+  if (order.field === 'created' || order.field === 'updated') {
+    return order.desc ? `${order.field}_max DESC, id` : `${order.field}_min ASC, id`
+  }
+  const b = boundExpr(order, params, valueKey)
+  return order.desc
+    ? `${b} IS NOT NULL, (${b}->>'nulls')::boolean DESC, (${b}->'max') DESC, id`
+    : `(${b}->'min') ASC NULLS FIRST, id`
+}
+
+async function candidates(
+  tx: Tx,
+  database: string,
+  scopes: ColdScope[],
+  opts: { only?: string[]; order?: ColdOrder; valueKey?: string | null; boundary?: (params: unknown[]) => string } = {}
+) {
+  if (!(await hasColdTable(database))) return []
+  const params: unknown[] = [scopes[0].collection]
+  const alternatives = scopes.map((scope) => {
+    const preds = prune(scope, params)
+    return preds.length ? `(${preds.join(' AND ')})` : 'true'
+  })
+  let where = `collection = $1 AND (${alternatives.join(' OR ')})`
+  if (opts.only) {
+    params.push(opts.only)
+    where += ` AND id = ANY($${params.length}::bigint[])`
+  }
+  if (opts.boundary) where += ` AND ${opts.boundary(params)}`
+  const orderBy = blockOrder(opts.order, params, opts.valueKey ?? null)
+  return viaIndex<{ id: string; rows: number }[]>(tx, `SELECT id, rows FROM ${coldTable(database)} WHERE ${where} ORDER BY ${orderBy}`, params)
+}
+
+/** A temp table holding loaded cold rows as text, one row per block, parsed by the query that reads it. */
+// lz4 keeps loaded blocks small on disk: a read over every block writes about a tenth of its raw text.
+const createTemp = (tx: Tx, name: string) => tx.unsafe(`CREATE TEMP TABLE ${name} (lines text COMPRESSION lz4) ON COMMIT DROP`)
+
+export class ColdReadTooLarge extends Error {}
+
+/** Raw text one read may load: a quarter of the free disk, so cold reads can never fill it. */
+function tempBudget(): { left: number } {
+  try {
+    const stat = fs.statfsSync(DATA_DIR)
+    return { left: (stat.bavail * stat.bsize) / 4 }
+  } catch {
+    return { left: Infinity }
+  }
+}
+
+const tempRows = (temp: string) =>
+  `(SELECT j->>0 AS id, j->3 AS data, (j->>1)::bigint AS created_at, (j->>2)::bigint AS updated_at
+    FROM pg_temp.${temp}, string_to_table(${temp}.lines, E'\\n') AS line, LATERAL (SELECT line::jsonb AS j) parsed)`
+
+const unionSource = (database: string, collection: string, temp: string) =>
+  `(SELECT id, data, created_at, updated_at FROM ${qualifiedTableName(database, collection)} UNION ALL SELECT * FROM ${tempRows(temp)} AS cold) AS docs`
+
+const NEEDS_ESCAPE = /["\\\u0000-\u001f\ud800-\udfff]/
+
+/** `"field": "value"` exactly as Postgres writes it in jsonb text, or null when escaping could make it differ. */
+function needle(field: string, value: unknown): string | null {
+  if (typeof value !== 'string' || NEEDS_ESCAPE.test(field) || NEEDS_ESCAPE.test(value)) return null
+  return `"${field}": "${value}"`
+}
+
+/**
+ * A cheap test every line that can match the scope passes: created/updated bounds are exact,
+ * and a top-level string equality needs its `"field": "value"` text in the line. Postgres
+ * still applies every condition to the lines that pass.
+ */
+function lineFilter(scope: ColdScope): (line: string) => boolean {
+  const tests: ((line: string) => boolean)[] = []
+  const anyOf = (field: string, values: unknown[]) => {
+    const needles = values.map((value) => needle(field, value))
+    if (needles.length && needles.every((n) => n !== null)) tests.push((line) => needles.some((n) => line.includes(n!)))
+  }
+  for (const [field, op, value] of scope.wheres) {
+    if (field === 'created' || field === 'updated') {
+      const n = typeof value === 'number' ? value : typeof value === 'string' && /^-?\d+$/.test(value) ? Number(value) : NaN
+      if (!Number.isSafeInteger(n) || !['<', '<=', '>', '>=', '=='].includes(op)) continue
+      const second = field === 'updated'
+      tests.push((line) => {
+        const idEnd = lineIdEnd(line)
+        const afterCreated = line.indexOf(',', idEnd + 1)
+        const t = second ? Number(line.slice(afterCreated + 1, line.indexOf(',', afterCreated + 1))) : Number(line.slice(idEnd + 1, afterCreated))
+        return op === '<' ? t < n : op === '<=' ? t <= n : op === '>' ? t > n : op === '>=' ? t >= n : t === n
+      })
+      continue
+    }
+    if (!FIELD_RE.test(field)) continue
+    if (op === '==') anyOf(field, [value])
+    else if (op === 'in' && Array.isArray(value)) anyOf(field, value)
+  }
+  for (const f of scope.filters ?? []) {
+    if (!FIELD_RE.test(f.field)) continue
+    if (f.values?.length) anyOf(f.field, f.values)
+    else if (!f.values && f.value !== null) anyOf(f.field, [f.value])
+  }
+  return (line) => tests.every((test) => test(line))
+}
+
+/** Loads blocks into a temp table, keeping only lines the scope's own conditions could select. */
+async function loadBlocks(
+  tx: Tx,
+  database: string,
+  scopes: ColdScope[],
+  blocks: { id: string }[],
+  name: string,
+  budget: { left: number },
+  create = true
+): Promise<number> {
+  if (create) await createTemp(tx, name)
+  const keep = scopes.length === 1 ? lineFilter(scopes[0]) : () => true
+  let rows = 0
+  for (const { id } of blocks) {
+    const [block] = await tx.unsafe<BlockRef[]>(`SELECT id, rows, checksum, payload FROM ${coldTable(database)} WHERE id = $1`, [id])
+    if (!block) continue
+    const lines = (await decode(block)).filter(keep)
+    if (!lines.length) continue
+    const text = lines.join('\n')
+    budget.left -= text.length
+    if (budget.left < 0) {
+      throw new ColdReadTooLarge('This read would unpack more cold rows than the disk has room for; narrow it with a created range or a declared equals field')
+    }
+    await tx.unsafe(`INSERT INTO ${name} VALUES ($1)`, [text])
+    rows += lines.length
+  }
+  return rows
+}
+
+/**
+ * Runs a read on collections with cold rows in one repeatable-read snapshot. `build` makes the
+ * SQL, given each cold collection's union source; `run` executes it in the transaction.
+ *
+ * With `page` (an ordered read with a limit), blocks load in the order their rows can first
+ * appear, and loading stops once every remaining block sorts entirely after the last row of a
+ * full page: the newest page of months of cold rows reads none of them, the oldest reads one.
+ */
+export async function coldQuery<T>(
+  database: string,
+  scopes: ColdScope[],
+  opts: {
+    page?: { order: ColdOrder; limit: number | null; offset: number; top: () => { query: string; params: unknown[] } }
+    build: (sources?: Map<string, string>) => { query: string; params: unknown[] }
+    run: (tx: Tx, query: string, params: unknown[], coldBlocks: number) => Promise<T>
+  }
+): Promise<{ result: T; cold: ColdInfo }> {
+  const t0 = performance.now()
+  const budget = tempBudget()
+  return sql.begin('isolation level repeatable read', async (tx) => {
+    const groups = new Map<string, ColdScope[]>()
+    for (const scope of scopes) groups.set(scope.collection, [...(groups.get(scope.collection) ?? []), scope])
+    const main = scopes[0].collection
+    const paged = opts.page?.limit != null && scopes[0].main ? opts.page : null
+    const found = new Map<string, { id: string; rows: number }[]>()
+    for (const [collection, group] of groups) {
+      if (collection === main && paged) continue
+      const blocks = await candidates(tx, database, group)
+      if (blocks.length) found.set(collection, blocks)
+    }
+    const info = (blocks: number, rows: number) => ({ blocks, rows, ms: performance.now() - t0 })
+    const lastOf = (rows: unknown) => {
+      const list = rows as { id: string }[]
+      return list.length === paged!.limit ? list[list.length - 1].id : null
+    }
+
+    if (paged && found.size === 0) {
+      const group = groups.get(main)!
+      const hotTable = qualifiedTableName(database, main)
+      const valueKey = group.length === 1 ? valueBoundKey(group[0], paged.order) : null
+      let { query, params } = opts.build()
+      let page = await opts.run(tx, query, params, 0)
+      let last = lastOf(page)
+      let remaining: { id: string; rows: number }[] = await candidates(tx, database, group, {
+        order: paged.order,
+        valueKey,
+        boundary: last === null ? undefined : (p) => boundaryPredicate(hotTable, paged.order, last!, p, valueKey),
+      })
+      if (!remaining.length) return { result: page, cold: info(0, 0) }
+      // No hot row past the hot query's first offset+limit can reach the page, so those rows are
+      // copied once and each round below reads temp tables instead of scanning the hot table again.
+      // Without an offset they are the page just read, copied by id.
+      const temp = 'ezbase_cold_0'
+      await tx.unsafe(`CREATE TEMP TABLE ezbase_hot (id text, data jsonb, created_at bigint, updated_at bigint) ON COMMIT DROP`)
+      if (paged.offset === 0) {
+        const ids = (page as unknown as { id: string }[]).map((row) => row.id)
+        await tx.unsafe(`INSERT INTO ezbase_hot SELECT id, data, created_at, updated_at FROM ${hotTable} WHERE id = ANY($1::text[])`, [ids])
+      } else {
+        const top = paged.top()
+        await tx.unsafe(`INSERT INTO ezbase_hot SELECT id, data, created_at, updated_at FROM (${top.query}) top`, top.params as any[])
+      }
+      const source = `(SELECT id, data, created_at, updated_at FROM pg_temp.ezbase_hot UNION ALL SELECT * FROM ${tempRows(temp)} AS cold) AS docs`
+      const sources = new Map([[main, source]])
+      await createTemp(tx, temp)
+      let blocks = 0
+      let rows = 0
+      let chunk = 1
+      while (remaining.length) {
+        const take = remaining.slice(0, chunk)
+        chunk *= 2
+        rows += await loadBlocks(tx, database, group, take, temp, budget, false)
+        blocks += take.length
+        ;({ query, params } = opts.build(sources))
+        page = await opts.run(tx, query, params, blocks)
+        last = lastOf(page)
+        const rest = remaining.slice(take.length)
+        if (!rest.length) break
+        remaining = last === null
+          ? rest
+          : await candidates(tx, database, group, {
+              only: rest.map((b) => b.id),
+              order: paged.order,
+              valueKey,
+              boundary: (p) => boundaryPredicate(source, paged.order, last!, p, valueKey),
+            })
+      }
+      return { result: page, cold: info(blocks, rows) }
+    }
+
+    if (paged) {
+      const blocks = await candidates(tx, database, groups.get(main)!)
+      if (blocks.length) found.set(main, blocks)
+    }
+    if (found.size === 0) {
+      const { query, params } = opts.build()
+      return { result: await opts.run(tx, query, params, 0), cold: info(0, 0) }
+    }
+    const sources = new Map<string, string>()
+    let blocks = 0
+    let rows = 0
+    let n = 0
+    for (const [collection, list] of found) {
+      const name = `ezbase_cold_${n++}`
+      rows += await loadBlocks(tx, database, groups.get(collection)!, list, name, budget)
+      blocks += list.length
+      sources.set(collection, unionSource(database, collection, name))
+    }
+    const loaded = info(blocks, rows)
+    const { query, params } = opts.build(sources)
+    return { result: await opts.run(tx, query, params, blocks), cold: loaded }
+  }) as Promise<{ result: T; cold: ColdInfo }>
+}
+
+/**
+ * Delete by query on a collection with cold rows: matching cold rows leave their blocks and
+ * matching hot rows are deleted, in one transaction. Returns how many cold rows went.
+ */
+export async function deleteColdWhere(
+  tx: Tx,
+  database: string,
+  collection: string,
+  scopes: ColdScope[],
+  predicates: (sources: Map<string, string>, params: unknown[]) => string[]
+): Promise<{ sources: Map<string, string>; removed: number }> {
+  const sources = new Map<string, string>()
+  const groups = new Map<string, ColdScope[]>()
+  for (const scope of scopes) groups.set(scope.collection, [...(groups.get(scope.collection) ?? []), scope])
+  let n = 0
+  let mainTemp: string | null = null
+  for (const [name, group] of groups) {
+    const blocks = await candidates(tx, database, group)
+    if (!blocks.length) continue
+    const temp = `ezbase_cold_${n++}`
+    await loadBlocks(tx, database, name === collection ? [] : group, blocks, temp, tempBudget())
+    sources.set(name, unionSource(database, name, temp))
+    if (name === collection) mainTemp = temp
+  }
+  if (!mainTemp) return { sources, removed: 0 }
+  const params: unknown[] = []
+  const preds = predicates(sources, params)
+  const matched = await tx.unsafe<{ id: string }[]>(
+    `SELECT id FROM ${tempRows(mainTemp)} AS docs WHERE ${preds.length ? preds.join(' AND ') : 'true'}`,
+    params as any[]
+  )
+  const removed = await takeCold(tx, database, collection, matched.map((row) => row.id), 'remove')
+  return { sources, removed: removed.length }
+}
+
+/** Every cold row of a collection as backup JSONL lines, read in the caller's snapshot. */
+export async function* coldBackupLines(tx: Tx, database: string, collection: string): AsyncGenerator<string> {
+  if (!(await hasColdTable(database))) return
+  const ids = await tx.unsafe<{ id: string }[]>(`SELECT id FROM ${coldTable(database)} WHERE collection = $1 ORDER BY id`, [collection])
+  for (const { id } of ids) {
+    const [block] = await tx.unsafe<BlockRef[]>(`SELECT id, rows, checksum, payload FROM ${coldTable(database)} WHERE id = $1`, [id])
+    if (!block) continue
+    for (const line of await decode(block)) {
+      const idEnd = lineIdEnd(line)
+      const afterCreated = line.indexOf(',', idEnd + 1)
+      const afterUpdated = line.indexOf(',', afterCreated + 1)
+      yield `{"id":${line.slice(1, idEnd)},"data":${line.slice(afterUpdated + 1, -1)},"created_at":${line.slice(idEnd + 1, afterCreated)},"updated_at":${line.slice(afterCreated + 1, afterUpdated)}}`
+    }
+  }
+}
+
+export async function coldRowCount(database: string, collection: string): Promise<number> {
+  return totals.get(keyOf(database, collection))?.rows ?? 0
+}
+
+// ── Archiver ─────────────────────────────────────────────────────
+
+async function createdIndexed(database: string, collection: string): Promise<boolean> {
+  const [row] = await sql<{ ok: boolean }[]>`
+    SELECT EXISTS (
+      SELECT 1 FROM pg_index i
+      JOIN pg_class t ON t.oid = i.indrelid
+      JOIN pg_namespace n ON n.oid = t.relnamespace
+      JOIN pg_attribute a ON a.attrelid = t.oid AND a.attnum = i.indkey[0]
+      WHERE n.nspname = ${`db_${database}`} AND t.relname = ${`col_${collection}`}
+        AND a.attname = 'created_at' AND i.indisvalid AND i.indpred IS NULL
+    ) AS ok`
+  return row.ok
+}
+
+async function collectionTables(): Promise<{ database: string; collection: string }[]> {
+  const rows = await sql<{ schema: string; table: string }[]>`
+    SELECT n.nspname AS schema, c.relname AS table
+    FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+    WHERE n.nspname LIKE 'db\\_%' ESCAPE '\\' AND c.relname LIKE 'col\\_%' ESCAPE '\\' AND c.relkind = 'r'
+    ORDER BY 1, 2`
+  return rows
+    .map((row) => ({ database: row.schema.slice(3), collection: row.table.slice(4) }))
+    .filter(({ database, collection }) => !validateDatabaseName(database) && !validateCollectionName(collection))
+}
+
+const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
+
+function diskTooFull(): boolean {
+  try {
+    const stat = fs.statfsSync(DATA_DIR)
+    return stat.bavail / stat.blocks < MIN_FREE_FRACTION
+  } catch {
+    return false
+  }
+}
+
+async function archive(database: string, collection: string, afterDays: number) {
+  const key = keyOf(database, collection)
+  if (!(await createdIndexed(database, collection))) {
+    activity.set(key, { state: 'waiting for index', since: Date.now() })
+    return
+  }
+  await ensureColdTable(database)
+  await rekey(database, collection)
+  const cutoff = Date.now() - afterDays * DAY_MS
+  activity.set(key, { state: 'archiving', since: Date.now() })
+  const [{ rows: hotBefore }] = await sql<{ rows: number }[]>`SELECT greatest(reltuples, 0)::float8 AS rows FROM pg_class WHERE oid = ${qualifiedTableName(database, collection)}::regclass`
+  let after: { created: string; id: string } | null = null
+  let moved = 0
+  try {
+    while (present && file.collections[collection]) {
+      const t0 = performance.now()
+      const block = await archiveBlock(database, collection, cutoff, after)
+      if (!block) break
+      after = block.last
+      moved += block.rows
+      const t = totals.get(key) ?? { blocks: 0, rows: 0, bytes: 0, rawBytes: 0 }
+      totals.set(key, { blocks: t.blocks + 1, rows: t.rows + block.rows, bytes: t.bytes + block.bytes, rawBytes: t.rawBytes + block.raw })
+      await sleep(Math.max(20, performance.now() - t0))
+    }
+  } finally {
+    activity.delete(key)
+  }
+  lastPass.set(key, Date.now())
+  if (moved) {
+    await flushColdIndexes(database)
+    console.log(`ezbase: archived ${moved} rows of ${database}.${collection}`)
+    await sql.unsafe(`VACUUM (ANALYZE) ${qualifiedTableName(database, collection)}`)
+    await sql.unsafe(`ANALYZE ${coldTable(database)}`)
+    if (moved >= hotBefore * REINDEX_FRACTION) await reindex(database, collection)
+  }
+}
+
+/**
+ * Rebuilds a collection's indexes after a pass took a large share of its rows. VACUUM only marks
+ * their entries free for reuse; REINDEX CONCURRENTLY writes compact copies and returns the space
+ * to the disk without blocking reads or writes.
+ */
+async function reindex(database: string, collection: string) {
+  const indexes = await sql<{ name: string; bytes: string }[]>`
+    SELECT c.relname AS name, pg_relation_size(c.oid) AS bytes
+    FROM pg_index i
+    JOIN pg_class c ON c.oid = i.indexrelid
+    JOIN pg_class t ON t.oid = i.indrelid
+    JOIN pg_namespace n ON n.oid = t.relnamespace
+    WHERE n.nspname = ${`db_${database}`} AND t.relname = ${`col_${collection}`} AND i.indisvalid
+    ORDER BY pg_relation_size(c.oid) DESC`
+  let before = 0
+  let after = 0
+  for (const { name, bytes } of indexes) {
+    const index = `${schemaName(database)}."${name}"`
+    try {
+      await sql.unsafe(`REINDEX INDEX CONCURRENTLY ${index}`)
+      const [row] = await sql<{ bytes: string }[]>`SELECT pg_relation_size(${index}::regclass) AS bytes`
+      before += Number(bytes)
+      after += Number(row.bytes)
+    } catch (error) {
+      console.error(`ezbase: rebuilding ${database}.${name} failed:`, error)
+      // A failed concurrent rebuild leaves an invalid copy that would only take space.
+      await sql.unsafe(`DROP INDEX CONCURRENTLY IF EXISTS ${schemaName(database)}."${name}_ccnew"`).catch(() => {})
+    }
+  }
+  if (before) console.log(`ezbase: rebuilt ${database}.${collection} indexes: ${before} → ${after} bytes`)
+}
+
+/** An encoded line back into its parts, with the document left as Postgres' text. */
+function splitLine(line: string): Line {
+  const idEnd = lineIdEnd(line)
+  const afterCreated = line.indexOf(',', idEnd + 1)
+  const afterUpdated = line.indexOf(',', afterCreated + 1)
+  return { id: JSON.parse(line.slice(1, idEnd)), created_at: line.slice(idEnd + 1, afterCreated), updated_at: line.slice(afterCreated + 1, afterUpdated), data: line.slice(afterUpdated + 1, -1) }
+}
+
+/**
+ * Brings blocks keyed under an older indexes.json up to the current key spec: keys from the
+ * block's own rows, bounds computed by Postgres over them. Rows and payload are untouched.
+ */
+async function rekey(database: string, collection: string) {
+  const key = keyOf(database, collection)
+  const marker = keySpec(collection).marker(collection)
+  const stale = await sql.unsafe<{ id: string }[]>(
+    `SELECT id FROM ${coldTable(database)} WHERE collection = $1 AND NOT keys @> ARRAY[$2::bigint] ORDER BY id`, [collection, marker])
+  if (!stale.length) return
+  activity.set(key, { state: 'rekeying', since: Date.now() })
+  try {
+    for (const { id } of stale) {
+      const t0 = performance.now()
+      await sql.begin(async (tx) => {
+        const [block] = await tx.unsafe<BlockRef[]>(`SELECT id, rows, checksum, payload FROM ${coldTable(database)} WHERE id = $1 FOR UPDATE SKIP LOCKED`, [id])
+        if (!block) return
+        const lines = await decode(block)
+        await createTemp(tx, 'ezbase_rekey')
+        await tx.unsafe(`INSERT INTO ezbase_rekey VALUES ($1)`, [lines.join('\n')])
+        const keys = blockKeys(collection, lines.map(splitLine))
+        const bounds = await blockBounds(tx, collection, `${tempRows('ezbase_rekey')} rows`, [])
+        await tx.unsafe(`UPDATE ${coldTable(database)} SET keys = $2::bigint[], bounds = $3::jsonb WHERE id = $1`, [id, keys, bounds] as any[])
+      })
+      await sleep(Math.max(20, performance.now() - t0))
+    }
+  } finally {
+    activity.delete(key)
+  }
+  await flushColdIndexes(database)
+  console.log(`ezbase: rekeyed ${stale.length} blocks of ${database}.${collection}`)
+}
+
+async function thaw(database: string, collection: string) {
+  const key = keyOf(database, collection)
+  activity.set(key, { state: 'restoring', since: Date.now() })
+  let moved = 0
+  try {
+    while (!(present && file.collections[collection])) {
+      if (diskTooFull()) {
+        activity.set(key, { state: 'paused: disk full', since: Date.now() })
+        return
+      }
+      const t0 = performance.now()
+      const block = await thawBlock(database, collection)
+      if (!block) {
+        totals.delete(key)
+        break
+      }
+      if (block.conflicts) console.warn(`ezbase: ${block.conflicts} rows of ${database}.${collection} were already hot; kept the hot copy`)
+      moved += block.rows
+      adjustTotals(database, collection, -1, -block.rows)
+      activity.set(key, { state: 'restoring', since: activity.get(key)!.since })
+      await sleep(Math.max(20, performance.now() - t0))
+    }
+  } finally {
+    if (activity.get(key)?.state === 'restoring') activity.delete(key)
+  }
+  if (moved) {
+    await flushColdIndexes(database)
+    console.log(`ezbase: restored ${moved} cold rows of ${database}.${collection}`)
+    await sql.unsafe(`ANALYZE ${qualifiedTableName(database, collection)}`)
+  }
+}
+
+async function tick() {
+  await refreshTotals()
+  if (!present) return
+  const now = Date.now()
+  for (const key of [...totals.keys()]) {
+    const [database, collection] = key.split('/')
+    if (!file.collections[collection]) await thaw(database, collection)
+  }
+  for (const { database, collection } of await collectionTables()) {
+    const entry = file.collections[collection]
+    if (!entry) continue
+    if (now - (declaredSince.get(collection) ?? now) < GRACE_MS) continue
+    const key = keyOf(database, collection)
+    if (now - (lastPass.get(key) ?? 0) < PASS_EVERY_MS) continue
+    await archive(database, collection, entry.afterDays)
+  }
+}
+
+function kick() {
+  lastPass.clear()
+  chain = chain.then(tick).catch((error) => console.error('ezbase: cold storage pass failed:', error))
+}
+
+export async function initCold() {
+  const next = read()
+  if (next) setFile(next)
+  // Rows declared before this process started have been cold-aware in every earlier process.
+  for (const name of declaredSince.keys()) declaredSince.set(name, 0)
+  await refreshTotals()
+  const count = Object.keys(file.collections).length
+  if (present) console.log(`ezbase: cold.json declares ${count} collection${count === 1 ? '' : 's'}`)
+  setInterval(() => {
+    chain = chain.then(tick).catch((error) => console.error('ezbase: cold storage pass failed:', error))
+  }, TICK_MS)
+  chain = chain.then(() => sleep(GRACE_MS)).then(tick).catch((error) => console.error('ezbase: cold storage pass failed:', error))
+}
+
+export function watchCold() {
+  try {
+    let debounce: ReturnType<typeof setTimeout> | null = null
+    const dir = COLD_PATH.slice(0, COLD_PATH.lastIndexOf('/')) || '.'
+    const name = COLD_PATH.slice(COLD_PATH.lastIndexOf('/') + 1)
+    fs.watch(dir, (_event, changed) => {
+      if (changed !== name) return
+      if (debounce) clearTimeout(debounce)
+      debounce = setTimeout(() => {
+        try {
+          const next = read()
+          if (!next) return
+          setFile(next)
+          console.log('ezbase: cold.json reloaded')
+          kick()
+        } catch (error) {
+          console.warn('ezbase: failed to reload cold.json:', error)
+        }
+      }, 200)
+    })
+  } catch {
+    // No /data directory to watch (local dev): cold.json can still be written through the API.
+  }
+}
+
+// ── Status ───────────────────────────────────────────────────────
+
+export type ColdStatus = {
+  database: string
+  collection: string
+  afterDays: number | null
+  hot: { rows: number; bytes: number }
+  cold: Totals
+  state: Activity['state'] | null
+  lastPass: number | null
+}
+
+/** Hot and cold rows and bytes for one collection; hot bytes are the table plus its indexes. */
+export async function coldStatus(database: string, collection: string): Promise<ColdStatus> {
+  const key = keyOf(database, collection)
+  const [hot] = await sql<{ rows: string; bytes: string }[]>`
+    SELECT greatest(c.reltuples, 0)::bigint AS rows, pg_total_relation_size(c.oid) AS bytes
+    FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+    WHERE n.nspname = ${`db_${database}`} AND c.relname = ${`col_${collection}`}`
+  const cold = totals.get(key) ?? { blocks: 0, rows: 0, bytes: 0, rawBytes: 0 }
+  return {
+    database,
+    collection,
+    afterDays: present ? file.collections[collection]?.afterDays ?? null : null,
+    hot: { rows: Number(hot?.rows ?? 0), bytes: Number(hot?.bytes ?? 0) },
+    cold: { ...cold },
+    state: activity.get(key)?.state ?? null,
+    lastPass: lastPass.get(key) ?? null,
+  }
+}
+
+export async function coldOverview(): Promise<ColdStatus[]> {
+  await refreshTotals()
+  const out: ColdStatus[] = []
+  const seen = new Set<string>()
+  for (const { database, collection } of await collectionTables()) {
+    const key = keyOf(database, collection)
+    if (!(present && file.collections[collection]) && !totals.has(key)) continue
+    seen.add(key)
+    out.push(await coldStatus(database, collection))
+  }
+  return out
+}

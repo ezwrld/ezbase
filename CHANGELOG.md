@@ -13,6 +13,44 @@ Pin a release tag (`ghcr.io/ezwrld/ezbase:1.17`) to control when you take upgrad
 
 ---
 
+## v1.27 — 2026-12-07
+
+Cold storage: old rows move into compressed blocks and stay readable through the same API. Off unless an instance's `cold.json` asks for it.
+
+### Added
+- **Cold storage.** `/data/cold.json` names collections whose old rows go cold: `{ "collections": { "market_quotes": { "afterDays": 30 } } }`. A row goes cold once it was created and last updated more than `afterDays` ago. ezbase packs those rows, about 4,096 at a time, into zstd blocks in a `_ezbase_cold` table inside the same database schema. Each block is one transaction (insert the block, delete the hot rows), so a crash can't lose or duplicate a row. On real Aura data, a cold market_quotes row takes 118 bytes (49 bytes of compressed document plus its id and value indexes). The same row takes 1,898 bytes hot, counting table and indexes.
+- **Same API, same results.** Get by id, list/query with `where`/`orderBy`/`limit`/`offset`, `fields`, `in` subqueries, aggregates, realtime and backups all include cold rows. Postgres still does all filtering, sorting and grouping, so results match. Tested on 3.27M real Aura rows: 1,461 queries across 41 query shapes returned identical results archived and hot. Blocks list every value of the fields `indexes.json` declares as `equals`, every combination for a multi-field `equals` set (gameId + marketType), and the min/max of each `orderedBy` field, per value too for a single low-cardinality `equals` field (marketType = "runline"). So `where('gameId','==',x)` reads only blocks holding `x`, and an ordered page stops reading once no remaining block can change it. When `indexes.json` changes, blocks are rekeyed in the background; until a block is rekeyed it is simply read when it might match. Cold reads are slower. A read that must see every row (an aggregate over the whole collection) unpacks every block.
+- **Writes bring rows back hot.** PATCH, PUT and DELETE on a cold row move it back hot inside the same transaction, keeping its `created`. Delete by query removes matching cold rows too.
+- **One call brings everything back hot.** Remove a collection from `cold.json`, or `PUT /api/cold/collections/:col {"afterDays": null}`, or `PUT /api/cold {"collections": {}}`.
+- **Disk.** On Aura dev, cold storage on its six growing collections (market_quotes, market_resolutions, market_snapshots, market_source_snapshots, market_consensus, api_usage_events) packed 29.4M rows into 3.5 GB of blocks (including their indexes) and took Postgres' data dir from 160.88 GB to 145.17 GB, from online index rebuilds (the six collections' indexes 28.0 GB → 7.2 GB). The six table files then stayed byte-identical for 86 minutes while Aura kept writing into the freed space. Archiving runs at about 2,000–4,000 rows a second on that VPS. After a pass that archives at least 10% of a table, ezbase runs `VACUUM` and rebuilds that table's indexes with `REINDEX INDEX CONCURRENTLY`, which returns their space to the disk without blocking reads or writes. The table file itself keeps its size: Postgres reuses the freed space for new rows, so growth stops. Only `VACUUM FULL`, which locks the table while it rewrites it, shrinks the file.
+- `GET /api/cold` (admin): `cold.json` plus every declared or cold-holding collection with hot/cold rows and bytes and its state (`archiving`, `restoring`, `rekeying`, `waiting for index`, `paused: disk full`). `GET /collections/:col/stats` adds `hot` and `cold`, and its `count` includes cold rows.
+- The console's Documents tab shows hot and cold rows and disk as two bars for any collection with cold storage, with the setting and an Edit button.
+
+### Upgrade considerations
+- Nothing changes without a `cold.json`. No table is created, and reads and writes take the same path as in 1.26. The release gate's upgrade check and a 3.27M-row Aura copy both upgraded with byte-identical rows and query results.
+- To pack a collection, it needs a declared `{ "orderedBy": "created" }` index in `indexes.json`. Until then, `GET /api/cold` shows `waiting for index`.
+- Reads and writes on a collection that holds cold rows add about 0.3 ms: one repeatable-read transaction and one index lookup on the block table. Other collections are unchanged.
+- A read that must unpack cold blocks costs about 50 ms per 4,096-row block. The aggregate timeout grows by 100 ms per block it reads, so an aggregate over a whole cold collection completes where 1.26 returned "Aggregate exceeded 15s". A single read may unpack at most a quarter of the free disk (as lz4-compressed temp text, about a tenth of that on disk); past that it returns 400 asking for a narrower `where`.
+- Once an instance holds cold rows, don't run an older image on it: 1.26 and earlier can't see cold rows. Bring everything back hot first (`PUT /api/cold {"collections": {}}`, then wait until `GET /api/cold` shows no cold rows).
+- Backups write cold rows as ordinary documents. Restoring one makes them hot until the restored instance's `cold.json` packs them again; `cold.json` itself is not in backups.
+
+### Agent prompt
+```
+Update this project to ezbase 1.27 (image ghcr.io/ezwrld/ezbase:1.27). GET {ezbase}/api/health must report "1.27". The SDK is unchanged.
+Nothing changes unless you add /data/cold.json. Do not add one unless the person running this project asked for cold storage.
+If they did:
+- Make sure indexes.json declares {"orderedBy": "created"} for each collection you will make cold.
+- Write /data/cold.json, or call the API (admin key):
+    curl -X PUT -H "Authorization: Bearer $ADMIN_KEY" -H 'Content-Type: application/json' \
+      $EZBASE/api/cold/collections/<collection> -d '{"afterDays": 30}'
+  If /data is mounted read-only, mount cold.json the same way you mount rules.json.
+- Watch GET $EZBASE/api/cold until the collection's state is null and cold.rows is set.
+- Queries need no change. Server-Timing shows cold;dur=…;desc="N blocks" when a read opened cold blocks.
+- To undo: PUT /api/cold/collections/<collection> {"afterDays": null}, then wait until GET /api/cold shows cold.rows 0 before running an older image.
+```
+
+---
+
 ## v1.26 — 2026-12-05
 
 Admins delete every document matching a query in one call.

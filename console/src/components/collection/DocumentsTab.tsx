@@ -4,6 +4,7 @@ import { AlertCircle, Check, ChevronRight, Copy, Loader2, Pencil, Radio, Trash2 
 import { useDocuments, type EzDocument } from '@/hooks/useDocuments'
 import { ago, api, ApiError, dbBase, num, TYPE_COLOR, typeOf } from '@/lib/api'
 import { Notice } from './ShapesTab'
+import { ColdStorage } from './ColdStorage'
 
 export function cellText(value: unknown): string {
   if (value === undefined) return ''
@@ -42,6 +43,7 @@ export function DocumentsTab({ database, collection, docId, total }: Props) {
             <Radio className="h-3 w-3" /> Live · newest {Math.min(documents.length, 100)}
           </span>
         </div>
+        <ColdStorage database={database} collection={collection} />
         {loading && <Notice icon={<Loader2 className="h-4 w-4 animate-spin" />} text="Loading documents" />}
         {error && <Notice icon={<AlertCircle className="h-4 w-4" />} text={error} tone="error" />}
         {!loading && !error && documents.length === 0 && <Notice text="No documents" />}

@@ -24,6 +24,23 @@ import { collectionIndexes, declaredIndexStatus, recordUnserved, suggestedIndexe
 import { analyzeShapes } from './shapes.js'
 import { hasExplicitCollectionRule } from './rules.js'
 import type { AppliedFilter } from './rules.js'
+import {
+  coldEnabled,
+  coldOverview,
+  coldQuery,
+  coldScopes,
+  coldStatus,
+  deleteColdWhere,
+  forgetDatabase,
+  getColdFile,
+  readDoc,
+  takeCold,
+  writeColdCollection,
+  writeColdFile,
+  type ColdFile,
+  type ColdInfo,
+  type ColdOrder,
+} from './cold.js'
 
 // ── Helpers ───────────────────────────────────────────────────
 type JsonValue = Parameters<typeof sql.json>[0]
@@ -114,16 +131,85 @@ type QueryTarget = { database: string; collection: string; index: string; unserv
  */
 async function runReported(c: Context, target: QueryTarget, query: string, params: unknown[], run: () => Promise<any[]>) {
   c.header('X-Ezbase-Index', target.index)
-  if ((c.get('role') || 'anonymous') === 'admin' && c.req.header('x-ezbase-explain')) {
-    const [{ 'QUERY PLAN': plan }] = await sql.unsafe(`EXPLAIN (ANALYZE, FORMAT JSON) ${query}`, params as any[])
-    c.header('X-Ezbase-Plan', summarizePlan(plan[0]))
-  }
+  await explainInto(c, (q, p) => sql.unsafe(q, p as any[]), query, params)
   const t0 = performance.now()
   const rows = await run()
   const ms = performance.now() - t0
   c.header('Server-Timing', `db;dur=${ms.toFixed(1)}`)
   recordUnserved(target.database, target.collection, target.unserved, ms)
   return rows
+}
+
+/** An admin's X-Ezbase-Explain: the real plan, run on the same connection as the query. */
+async function explainInto(c: Context, exec: (query: string, params: unknown[]) => Promise<any[]>, query: string, params: unknown[]) {
+  if ((c.get('role') || 'anonymous') !== 'admin' || !c.req.header('x-ezbase-explain')) return
+  const [{ 'QUERY PLAN': plan }] = await exec(`EXPLAIN (ANALYZE, FORMAT JSON) ${query}`, params)
+  c.header('X-Ezbase-Plan', summarizePlan(plan[0]))
+}
+
+/** Headers for a read that went through cold storage: total database time, and what cold blocks it read. */
+function reportCold(c: Context, target: QueryTarget, ms: number, cold: ColdInfo) {
+  c.header('X-Ezbase-Index', target.index)
+  c.header('Server-Timing', `db;dur=${ms.toFixed(1)}, cold;dur=${cold.ms.toFixed(1)};desc="${cold.blocks} blocks, ${cold.rows} rows"`)
+  recordUnserved(target.database, target.collection, target.unserved, ms)
+}
+
+/** How many rows of the full ordering a page reaches: its offset plus its limit. */
+function pageEnd(offset: string | undefined, limit: number): number {
+  const n = parseInt(offset || '0', 10)
+  return (n > 0 ? n : 0) + limit
+}
+
+/** The order a list query returns rows in, as cold storage needs it to skip blocks. */
+function listOrder(orderBy?: string, order?: string): ColdOrder {
+  if (!orderBy) return { field: 'created', desc: true }
+  return { field: orderBy, desc: (order || 'asc').toLowerCase() === 'desc' }
+}
+
+type Batches = AsyncIterator<Record<string, unknown>[]>
+
+/**
+ * Batches pulled from a producer that runs inside a transaction, one batch ahead at most, so a
+ * streamed read of a collection with cold rows keeps its snapshot open until the reader is done.
+ */
+function transactionBatches(produce: (emit: (rows: Record<string, unknown>[]) => Promise<void>, stopped: () => boolean) => Promise<unknown>): Batches {
+  const queue: Record<string, unknown>[][] = []
+  let finished = false
+  let failure: unknown = null
+  let stop = false
+  let wake: (() => void) | null = null
+  let drain: (() => void) | null = null
+  const notify = () => {
+    wake?.()
+    wake = null
+  }
+  produce(async (rows) => {
+    queue.push(rows)
+    notify()
+    if (queue.length > 1 && !stop) await new Promise<void>((resolve) => (drain = resolve))
+  }, () => stop).then(
+    () => { finished = true; notify() },
+    (error) => { failure = error; finished = true; notify() }
+  )
+  return {
+    async next() {
+      while (!queue.length && !finished) await new Promise<void>((resolve) => (wake = resolve))
+      if (queue.length) {
+        const value = queue.shift()!
+        drain?.()
+        drain = null
+        return { value, done: false }
+      }
+      if (failure) throw failure
+      return { value: undefined, done: true }
+    },
+    async return() {
+      stop = true
+      drain?.()
+      drain = null
+      return { value: undefined, done: true }
+    },
+  }
 }
 
 // An open cursor holds its transaction, which blocks vacuum and every concurrent index build,
@@ -134,10 +220,9 @@ const STREAM_IDLE_MS = 60_000
  * An uncapped admin read as a JSON array, pulled from a Postgres cursor 1000 rows at a
  * time, so the server holds one batch however many documents match.
  */
-function streamJsonArray(query: string, params: unknown[], onDone: (ms: number) => void): ReadableStream<Uint8Array> {
+function streamJsonArray(batches: Batches, onDone: (ms: number) => void): ReadableStream<Uint8Array> {
   const t0 = performance.now()
   const encoder = new TextEncoder()
-  const batches = (sql.unsafe(query, params as any[]) as any).cursor(1000)[Symbol.asyncIterator]() as AsyncIterator<Record<string, unknown>[]>
   let started = false
   let first = true
   let closed = false
@@ -197,6 +282,7 @@ function streamJsonArray(query: string, params: unknown[], onDone: (ms: number) 
 
 // Aggregates scan every matching row; cap them so one cannot monopolize the database.
 const AGGREGATE_TIMEOUT_MS = 15000
+const COLD_BLOCK_MS = 100
 
 /** Read access for each collection an `in` subquery reads, checked like a direct read. */
 async function resolveSubqueries(
@@ -257,7 +343,6 @@ function collectionRoutes(getDatabase: (c: Context) => string) {
     const id = c.req.param('id')
     const database = getDatabase(c)
     const docFilters = c.get('docFilters') as AppliedFilter[] | undefined
-    const table = qualifiedTable(database, collection)
 
     return streamSSE(c, async (stream) => {
       const sendSnapshot = async () => {
@@ -265,10 +350,8 @@ function collectionRoutes(getDatabase: (c: Context) => string) {
           await stream.writeSSE({ event: 'snapshot', data: 'null' })
           return
         }
-        const rows = await sql`
-          SELECT * FROM ${table} WHERE id = ${id}
-        `
-        let doc = rows.length > 0 ? formatDoc(rows[0]) : null
+        const row = await readDoc(database, collection, id)
+        let doc = row ? formatDoc(row) : null
         if (doc && docFilters && !docMatchesFilters(doc.data as Record<string, unknown>, docFilters)) {
           doc = null
         }
@@ -319,20 +402,23 @@ function collectionRoutes(getDatabase: (c: Context) => string) {
 
     const snapshot = async (): Promise<{ docs: ReturnType<typeof formatDoc>[] } | { error: string }> => {
       if (!(await collectionExists(database, collection))) return { docs: [] }
-      const { query, params, cap, unserved } = prepareQuery(
-        database,
-        collection,
-        whereParam,
-        orderBy,
-        order,
-        limitParam,
-        docFilters,
-        offsetParam,
-        fields,
-        subqueries
-      )
+      const build = (sources?: Map<string, string>) =>
+        prepareQuery(database, collection, whereParam, orderBy, order, limitParam, docFilters, offsetParam, fields, subqueries, false, sources)
+      const { query, params, cap, unserved, limitRows } = build()
+      const scopes = coldScopes(database, collection, parseWhere(whereParam), docFilters, subqueries)
       const t0 = performance.now()
-      const rows = await sql.unsafe(query, params as any[])
+      const rows = scopes.length
+        ? (await coldQuery(database, scopes, {
+            page: {
+              order: listOrder(orderBy, order),
+              limit: limitRows,
+              offset: pageEnd(offsetParam, 0),
+              top: () => prepareQuery(database, collection, whereParam, orderBy, order, String(pageEnd(offsetParam, limitRows!)), docFilters, undefined, undefined, subqueries, true),
+            },
+            build,
+            run: (tx, q, p) => tx.unsafe(q, p as any[]),
+          })).result
+        : await sql.unsafe(query, params as any[])
       recordUnserved(database, collection, unserved, performance.now() - t0)
       const truncated = truncationError(rows.length, cap)
       return truncated ? { error: truncated } : { docs: rows.map(formatDoc) }
@@ -415,7 +501,17 @@ function collectionRoutes(getDatabase: (c: Context) => string) {
              COALESCE(SUM(pg_column_size(data)), 0)::bigint AS size
       FROM ${table}
     `
-    return c.json({ count: rows[0].count, size: Number(rows[0].size) })
+    if (!coldEnabled(database, collection)) return c.json({ count: rows[0].count, size: Number(rows[0].size) })
+    const status = await coldStatus(database, collection)
+    return c.json({
+      count: rows[0].count + status.cold.rows,
+      size: Number(rows[0].size),
+      hot: { rows: rows[0].count, bytes: status.hot.bytes },
+      cold: { rows: status.cold.rows, bytes: status.cold.bytes, rawBytes: status.cold.rawBytes, blocks: status.cold.blocks },
+      afterDays: status.afterDays,
+      state: status.state,
+      writable: getColdFile().writable,
+    })
   })
 
   // ── List collections ─────────────────────────────────────────
@@ -479,10 +575,17 @@ function collectionRoutes(getDatabase: (c: Context) => string) {
     let unserved: DeclaredIndex | null
     let cap: number | null
     let stream: boolean
+    let limitRows: number | null
+    let build: (sources?: Map<string, string>) => ReturnType<typeof prepareQuery>
+    let scopes: ReturnType<typeof coldScopes>
+    let subqueries: SubqueryAccess
     try {
-      const resolved = await resolveSubqueries(c, database, parseWhere(c.req.query('where')))
+      const wheres = parseWhere(c.req.query('where'))
+      const resolved = await resolveSubqueries(c, database, wheres)
       if (!resolved.ok) return resolved.response
-      ;({ query, params, index, unserved, cap, stream } = prepareQuery(
+      subqueries = resolved.subqueries
+      const fields = parseFields(c.req.query('fields'))
+      build = (sources) => prepareQuery(
         database,
         collection,
         c.req.query('where'),
@@ -491,19 +594,56 @@ function collectionRoutes(getDatabase: (c: Context) => string) {
         c.req.query('limit'),
         docFilters,
         c.req.query('offset'),
-        parseFields(c.req.query('fields')),
+        fields,
         resolved.subqueries,
-        isAdmin
-      ))
+        isAdmin,
+        sources
+      )
+      ;({ query, params, index, unserved, cap, stream, limitRows } = build())
+      scopes = coldScopes(database, collection, wheres, docFilters, resolved.subqueries)
     } catch (error) {
       return c.json({ error: error instanceof Error ? error.message : 'Invalid query' }, 400)
     }
+    const target = { database, collection, index, unserved }
     if (stream) {
       c.header('X-Ezbase-Index', index)
       c.header('Content-Type', 'application/json; charset=utf-8')
-      return c.body(streamJsonArray(query, params, (ms) => recordUnserved(database, collection, unserved, ms)))
+      const batches: Batches = scopes.length
+        ? transactionBatches((emit, stopped) => coldQuery(database, scopes, {
+            build,
+            run: async (tx, q, p) => {
+              for await (const rows of (tx.unsafe(q, p as any[]) as any).cursor(1000)) {
+                if (stopped()) break
+                await emit(rows)
+              }
+            },
+          }))
+        : (sql.unsafe(query, params as any[]) as any).cursor(1000)[Symbol.asyncIterator]()
+      return c.body(streamJsonArray(batches, (ms) => recordUnserved(database, collection, unserved, ms)))
     }
-    const rows = await runReported(c, { database, collection, index, unserved }, query, params, () => sql.unsafe(query, params as any[]))
+    let rows: any[]
+    if (scopes.length) {
+      const t0 = performance.now()
+      // A cold read may unpack many blocks before it sends a byte; it keeps its connection past the idle limit.
+      ;(c.env as { timeout?: (req: Request, seconds: number) => void } | undefined)?.timeout?.(c.req.raw, 0)
+      const result = await coldQuery(database, scopes, {
+        page: {
+          order: listOrder(c.req.query('orderBy'), c.req.query('order')),
+          limit: limitRows,
+          offset: pageEnd(c.req.query('offset'), 0),
+          top: () => prepareQuery(database, collection, c.req.query('where'), c.req.query('orderBy'), c.req.query('order'), String(pageEnd(c.req.query('offset'), limitRows!)), docFilters, undefined, undefined, subqueries, true),
+        },
+        build,
+        run: async (tx, q, p) => {
+          await explainInto(c, (eq, ep) => tx.unsafe(eq, ep as any[]), q, p)
+          return tx.unsafe(q, p as any[])
+        },
+      })
+      rows = result.result
+      reportCold(c, target, performance.now() - t0, result.cold)
+    } else {
+      rows = await runReported(c, target, query, params, () => sql.unsafe(query, params as any[]))
+    }
     const truncated = truncationError(rows.length, cap)
     if (truncated) return c.json({ error: truncated }, 400)
     return c.json(rows.map(formatDoc))
@@ -523,27 +663,50 @@ function collectionRoutes(getDatabase: (c: Context) => string) {
     let index: string
     let unserved: DeclaredIndex | null
     let cap: number | null
+    let build: (sources?: Map<string, string>) => ReturnType<typeof prepareAggregate>
+    let scopes: ReturnType<typeof coldScopes>
     try {
       const req = parseAggregate(parsed.body)
       groupBy = req.groupBy ?? []
       const resolved = await resolveSubqueries(c, database, req.where ?? [])
       if (!resolved.ok) return resolved.response
-      ;({ query, params, index, unserved, cap } = prepareAggregate(
+      build = (sources) => prepareAggregate(
         database,
         collection,
         req,
         docFilters,
         (c.get('role') || 'anonymous') === 'admin',
-        resolved.subqueries
-      ))
+        resolved.subqueries,
+        sources
+      )
+      ;({ query, params, index, unserved, cap } = build())
+      scopes = coldScopes(database, collection, req.where ?? [], docFilters, resolved.subqueries)
     } catch (error) {
       return c.json({ error: error instanceof Error ? error.message : 'Invalid aggregate' }, 400)
     }
     try {
-      const rows = await runReported(c, { database, collection, index, unserved }, query, params, () => sql.begin(async (tx) => {
-        await tx.unsafe(`SET LOCAL statement_timeout = ${AGGREGATE_TIMEOUT_MS}`)
-        return tx.unsafe(query, params as any[])
-      }))
+      const target = { database, collection, index, unserved }
+      let rows: any[]
+      if (scopes.length) {
+        ;(c.env as { timeout?: (req: Request, seconds: number) => void } | undefined)?.timeout?.(c.req.raw, 0)
+        const t0 = performance.now()
+        const result = await coldQuery(database, scopes, {
+          build,
+          run: async (tx, q, p, coldBlocks) => {
+            // Cold rows are parsed by the aggregate itself, about 40ms per block.
+            await tx.unsafe(`SET LOCAL statement_timeout = ${AGGREGATE_TIMEOUT_MS + coldBlocks * COLD_BLOCK_MS}`)
+            await explainInto(c, (eq, ep) => tx.unsafe(eq, ep as any[]), q, p)
+            return tx.unsafe(q, p as any[])
+          },
+        })
+        rows = result.result
+        reportCold(c, target, performance.now() - t0, result.cold)
+      } else {
+        rows = await runReported(c, target, query, params, () => sql.begin(async (tx) => {
+          await tx.unsafe(`SET LOCAL statement_timeout = ${AGGREGATE_TIMEOUT_MS}`)
+          return tx.unsafe(query, params as any[])
+        }))
+      }
       const truncated = truncationError(rows.length, cap)
       if (truncated) return c.json({ error: truncated.replace('documents match', 'groups match') }, 400)
       return c.json(rows.map((row) => formatAggregateRow(row, groupBy)))
@@ -562,23 +725,19 @@ function collectionRoutes(getDatabase: (c: Context) => string) {
     if (!(await collectionExists(database, collection))) {
       return c.json({ error: 'Document not found' }, 404)
     }
-    const table = qualifiedTable(database, collection)
-
-    const rows = await sql`
-      SELECT * FROM ${table} WHERE id = ${id}
-    `
-    if (rows.length === 0) {
+    const row = await readDoc(database, collection, id)
+    if (!row) {
       return c.json({ error: 'Document not found' }, 404)
     }
     // Filter check — return 404 (not 403) to avoid leaking existence
     const singleFilters = c.get('docFilters') as AppliedFilter[] | undefined
     if (singleFilters) {
-      const data = rows[0].data as Record<string, unknown>
+      const data = row.data as Record<string, unknown>
       if (!docMatchesFilters(data, singleFilters)) {
         return c.json({ error: 'Document not found' }, 404)
       }
     }
-    const doc = formatDoc(rows[0])
+    const doc = formatDoc(row)
     c.header('ETag', documentEtag(doc.updated))
     return c.json(doc)
   })
@@ -596,12 +755,9 @@ function collectionRoutes(getDatabase: (c: Context) => string) {
     // Filter check on existing doc before overwrite
     const putFilters = c.get('docFilters') as AppliedFilter[] | undefined
     if (putFilters) {
-      const existing = await sql`SELECT data FROM ${table} WHERE id = ${id}`
-      if (existing.length > 0) {
-        const data = existing[0].data as Record<string, unknown>
-        if (!docMatchesFilters(data, putFilters)) {
-          return c.json({ error: 'Document not found' }, 404)
-        }
+      const existing = await readDoc(database, collection, id)
+      if (existing && !docMatchesFilters(existing.data as Record<string, unknown>, putFilters)) {
+        return c.json({ error: 'Document not found' }, 404)
       }
     }
 
@@ -617,13 +773,25 @@ function collectionRoutes(getDatabase: (c: Context) => string) {
 
     const now = Date.now()
 
-    const rows = await sql`
+    const upsert = (tx: typeof sql) => tx`
       INSERT INTO ${table} (id, data, created_at, updated_at)
       VALUES (${id}, ${sql.json(body as JsonValue)}, ${now}, ${now})
       ON CONFLICT (id)
       DO UPDATE SET data = EXCLUDED.data, updated_at = EXCLUDED.updated_at
       RETURNING *, (xmax = 0) AS is_new
     `
+    // A new row on a collection with cold rows may replace a cold one: checked before commit, so
+    // no reader sees both, and after the insert, so a row archived while it waited is found.
+    const rows = !coldEnabled(database, collection)
+      ? await upsert(sql)
+      : await sql.begin(async (trx) => {
+          const tx = trx as unknown as typeof sql
+          const inserted = await upsert(tx)
+          if (!inserted[0].is_new) return inserted
+          const [cold] = await takeCold(trx, database, collection, [id], 'remove')
+          if (!cold) return inserted
+          return tx`UPDATE ${table} SET created_at = ${cold.created_at} WHERE id = ${id} RETURNING *, false AS is_new`
+        })
 
     const doc = formatDoc(rows[0])
     const type = rows[0].is_new ? 'added' : 'modified'
@@ -643,10 +811,9 @@ function collectionRoutes(getDatabase: (c: Context) => string) {
     // Filter check before update
     const patchFilters = c.get('docFilters') as AppliedFilter[] | undefined
     if (patchFilters) {
-      const existing = await sql`SELECT data FROM ${table} WHERE id = ${id}`
-      if (existing.length === 0) return c.json({ error: 'Document not found' }, 404)
-      const data = existing[0].data as Record<string, unknown>
-      if (!docMatchesFilters(data, patchFilters)) {
+      const existing = await readDoc(database, collection, id)
+      if (!existing) return c.json({ error: 'Document not found' }, 404)
+      if (!docMatchesFilters(existing.data as Record<string, unknown>, patchFilters)) {
         return c.json({ error: 'Document not found' }, 404)
       }
     }
@@ -669,19 +836,27 @@ function collectionRoutes(getDatabase: (c: Context) => string) {
     }
 
     const now = Date.now()
-    const rows = expectedUpdated === null
-      ? await sql`
+    const update = (tx: typeof sql) => expectedUpdated === null
+      ? tx`
           UPDATE ${table}
           SET data = data || ${sql.json(body as JsonValue)}, updated_at = GREATEST(${now}, updated_at + 1)
           WHERE id = ${id}
           RETURNING *
         `
-      : await sql`
+      : tx`
           UPDATE ${table}
           SET data = data || ${sql.json(body as JsonValue)}, updated_at = GREATEST(${now}, updated_at + 1)
           WHERE id = ${id} AND updated_at = ${expectedUpdated}
           RETURNING *
         `
+    let rows: Record<string, unknown>[] = await update(sql)
+    // A cold row comes back hot, then takes the update, in one transaction.
+    if (rows.length === 0 && coldEnabled(database, collection)) {
+      rows = await sql.begin(async (trx) => {
+        const thawed = await takeCold(trx, database, collection, [id], 'thaw')
+        return thawed.length ? [...(await update(trx as unknown as typeof sql))] : []
+      })
+    }
 
     if (rows.length === 0) {
       if (expectedUpdated !== null) {
@@ -708,15 +883,18 @@ function collectionRoutes(getDatabase: (c: Context) => string) {
     const collection = c.req.param('collection')
     const database = getDatabase(c)
     let prepared: ReturnType<typeof prepareDelete>
+    let wheres: WhereClause[]
+    let subqueries: SubqueryAccess
     try {
-      const wheres = parseWhere(c.req.query('where'))
+      wheres = parseWhere(c.req.query('where'))
       if (wheres.length === 0) {
         return c.json({ error: 'where is required to delete by query' }, 400)
       }
       const resolved = await resolveSubqueries(c, database, wheres)
       if (!resolved.ok) return resolved.response
+      subqueries = resolved.subqueries
       if (!(await collectionExists(database, collection))) return c.json({ deleted: 0 })
-      prepared = prepareDelete(database, collection, wheres, resolved.subqueries)
+      prepared = prepareDelete(database, collection, wheres, subqueries)
     } catch (error) {
       return c.json({ error: error instanceof Error ? error.message : 'Invalid query' }, 400)
     }
@@ -725,13 +903,28 @@ function collectionRoutes(getDatabase: (c: Context) => string) {
     ;(c.env as { timeout?: (req: Request, seconds: number) => void } | undefined)?.timeout?.(c.req.raw, 0)
     c.header('X-Ezbase-Index', prepared.index)
     const t0 = performance.now()
-    const result = await sql.unsafe(prepared.query, prepared.params as any[])
+    const scopes = coldScopes(database, collection, wheres, undefined, subqueries)
+    let deleted: number
+    if (scopes.length) {
+      deleted = await sql.begin(async (tx) => {
+        const cold = await deleteColdWhere(tx, database, collection, scopes, (sources, params) => {
+          const { query, params: own } = prepareDelete(database, collection, wheres, subqueries, sources)
+          params.push(...own)
+          return [query.slice(query.indexOf(' WHERE ') + 7)]
+        })
+        const { query, params } = prepareDelete(database, collection, wheres, subqueries, cold.sources)
+        const hot = await tx.unsafe(query, params as any[])
+        return hot.count + cold.removed
+      })
+    } else {
+      deleted = (await sql.unsafe(prepared.query, prepared.params as any[])).count
+    }
     const ms = performance.now() - t0
     c.header('Server-Timing', `db;dur=${ms.toFixed(1)}`)
     recordUnserved(database, collection, prepared.unserved, ms)
 
-    if (result.count > 0) await publishChange({ type: 'removed', id: '*', collection, database })
-    return c.json({ deleted: result.count })
+    if (deleted > 0) await publishChange({ type: 'removed', id: '*', collection, database })
+    return c.json({ deleted })
   })
 
   app.delete('/collections/:collection/:id', async (c) => {
@@ -746,18 +939,21 @@ function collectionRoutes(getDatabase: (c: Context) => string) {
     // Filter check before delete
     const deleteFilters = c.get('docFilters') as AppliedFilter[] | undefined
     if (deleteFilters) {
-      const existing = await sql`SELECT data FROM ${table} WHERE id = ${id}`
-      if (existing.length === 0) return c.json({ error: 'Document not found' }, 404)
-      const data = existing[0].data as Record<string, unknown>
-      if (!docMatchesFilters(data, deleteFilters)) {
+      const existing = await readDoc(database, collection, id)
+      if (!existing) return c.json({ error: 'Document not found' }, 404)
+      if (!docMatchesFilters(existing.data as Record<string, unknown>, deleteFilters)) {
         return c.json({ error: 'Document not found' }, 404)
       }
     }
 
     const rows = await sql`
       DELETE FROM ${table} WHERE id = ${id}
-      RETURNING *
+      RETURNING id
     `
+    if (rows.length === 0 && coldEnabled(database, collection)) {
+      const removed = await sql.begin((trx) => takeCold(trx, database, collection, [id], 'remove'))
+      if (removed.length) rows.push({ id })
+    }
 
     if (rows.length === 0) {
       return c.json({ error: 'Document not found' }, 404)
@@ -805,6 +1001,41 @@ adminRoutes.put('/indexes/collections/:collection', async (c) => {
   }
 })
 
+// Cold storage (cold.json): every declared or cold-holding collection with hot and cold rows and bytes
+adminRoutes.get('/cold', async (c) => {
+  const role = c.get('role') || 'anonymous'
+  if (role !== 'admin') return c.json({ error: role === 'anonymous' ? 'Unauthorized' : 'Forbidden' }, role === 'anonymous' ? 401 : 403)
+  const { file, present, writable } = getColdFile()
+  return c.json({ file: present ? file : null, writable, collections: await coldOverview() })
+})
+
+// Replace cold.json; { "collections": {} } brings every cold row back hot
+adminRoutes.put('/cold', async (c) => {
+  const role = c.get('role') || 'anonymous'
+  if (role !== 'admin') return c.json({ error: role === 'anonymous' ? 'Unauthorized' : 'Forbidden' }, role === 'anonymous' ? 401 : 403)
+  const body = await c.req.json().catch(() => null)
+  try {
+    return c.json(writeColdFile(body as ColdFile))
+  } catch (error) {
+    const message = error instanceof Error ? error.message : 'Write failed'
+    return c.json({ error: message }, /read-only/.test(message) ? 409 : 400)
+  }
+})
+
+// One collection: { "afterDays": 30 } archives rows older than that; { "afterDays": null } brings them back hot
+adminRoutes.put('/cold/collections/:collection', async (c) => {
+  const role = c.get('role') || 'anonymous'
+  if (role !== 'admin') return c.json({ error: role === 'anonymous' ? 'Unauthorized' : 'Forbidden' }, role === 'anonymous' ? 401 : 403)
+  const body = await c.req.json().catch(() => null) as { afterDays?: unknown } | null
+  if (!body || !('afterDays' in body)) return c.json({ error: 'Body must be { "afterDays": n } or { "afterDays": null }' }, 400)
+  try {
+    return c.json(writeColdCollection(c.req.param('collection'), body.afterDays as number | null))
+  } catch (error) {
+    const message = error instanceof Error ? error.message : 'Write failed'
+    return c.json({ error: message }, /read-only/.test(message) ? 409 : 400)
+  }
+})
+
 adminRoutes.get('/databases', async (c) => {
   const role = c.get('role') || 'anonymous'
   if (role !== 'admin') {
@@ -835,6 +1066,7 @@ adminRoutes.delete('/db/:database', async (c) => {
   const schema = sql(`db_${database}`)
   await sql`DROP SCHEMA IF EXISTS ${schema} CASCADE`
   clearDatabaseCaches(database)
+  forgetDatabase(database)
 
   return c.json({ success: true })
 })
