@@ -57,3 +57,6 @@ jobs:
 
       - name: Upgrade from the latest release
         run: .github/upgrade-check.sh ezbase:ci ghcr.io/ezwrld/ezbase:latest
+
+      - name: Aura prod's shape (4 GiB, big documents, backfill writes, ANALYZE)
+        run: .github/prod-check.sh ezbase:ci 10

@@ -184,15 +184,19 @@ export function wherePredicates(
   return predicates
 }
 
+/**
+ * Documents come back as JSON text and go into the response as is: parsing a list into objects
+ * and serializing it again held about seven times its size in the API at once.
+ */
 function selectClause(fields?: string[]): string {
-  if (!fields) return '*'
+  if (!fields) return 'id, data::text AS data, created_at, updated_at'
 
   const names = fields.map((field) => `'${field}'`).join(', ')
   return `id, COALESCE((
     SELECT jsonb_object_agg(entry.key, entry.value)
     FROM jsonb_each(data) AS entry
     WHERE entry.key IN (${names})
-  ), '{}'::jsonb) AS data, created_at, updated_at`
+  ), '{}'::jsonb)::text AS data, created_at, updated_at`
 }
 
 const MAX_LIMIT = parseInt(process.env.EZBASE_MAX_LIMIT || '10000', 10)

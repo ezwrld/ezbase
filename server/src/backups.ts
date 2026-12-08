@@ -7,6 +7,7 @@ import { once } from 'node:events'
 import { Readable } from 'node:stream'
 import { StringDecoder } from 'node:string_decoder'
 import tar from 'tar-stream'
+import { applyCollection } from './indexes.js'
 import { sql, ensureCollection, qualifiedTable, qualifiedTableName, validateDatabaseName, validateCollectionName } from './db.js'
 import { publishChange } from './pubsub.js'
 import { getRules, isRulesReadonly, writeRules, validateRules, type RulesFile } from './rules.js'
@@ -621,6 +622,7 @@ export async function restoreFromStream(source: NodeJS.ReadableStream, opts: Res
     })
 
     await publishChange({ type: 'modified', id: '*', collection, database })
+    void applyCollection(database, collection)
   }
 
   async function restoreAuthEntry(table: string, stream: NodeJS.ReadableStream) {

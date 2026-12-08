@@ -34,6 +34,8 @@ const MAX_EQUALS = 3
 const MAX_PER_COLLECTION = 32
 const UNSERVED_FLUSH_MS = 15_000
 const UNSERVED_RETENTION_MS = 14 * 24 * 60 * 60 * 1000
+// Documents grow; statistics targets follow their size.
+const REAPPLY_MS = 60 * 60 * 1000
 
 let declared: IndexesFile = { collections: {} }
 let managed = false
@@ -117,7 +119,8 @@ function statisticsFor(database: string, collection: string): Map<string, string
   return wanted
 }
 
-async function syncStatistics(database: string, collection: string) {
+/** Creates and drops statistics objects to match the declared equality fields; true when it created one. */
+async function syncStatistics(database: string, collection: string): Promise<boolean> {
   const table = qualifiedTableName(database, collection)
   const wanted = statisticsFor(database, collection)
   const existing = await sql<{ name: string }[]>`
@@ -143,9 +146,55 @@ async function syncStatistics(database: string, collection: string) {
     await sql.unsafe(`DROP STATISTICS IF EXISTS ${schemaName(database)}."${name}"`)
       .catch((error) => console.error(`ezbase: dropping statistics ${database}.${name} failed:`, error))
   }
-  if (created) {
-    await sql.unsafe(`ANALYZE ${table}`)
-    console.log(`ezbase: added ${created} field statistics to ${database}.${collection}`)
+  if (created) console.log(`ezbase: added ${created} field statistics to ${database}.${collection}`)
+  return created > 0
+}
+
+/**
+ * Postgres builds each statistics object from every row ANALYZE samples, holding all of them
+ * detoasted at once (make_build_data), and samples 300 rows per point of statistics target.
+ * At the default target of 100, Aura's 114 KB games sampled 30,000 rows, 3.4 GB per object,
+ * and the OOM killer ended it. A table with statistics objects gets the target that keeps
+ * one object's rows under ANALYZE_SAMPLE_BYTES, on every column, index expression and object,
+ * since the sample size is the largest of them. Tables whose default sample fits keep the default.
+ */
+const ANALYZE_SAMPLE_BYTES = 128 * 1024 * 1024
+const DEFAULT_TARGET = 100
+
+async function sampleTarget(database: string, collection: string): Promise<number> {
+  const table = qualifiedTableName(database, collection)
+  const [{ rows }] = await sql<{ rows: number }[]>`SELECT reltuples::float8 AS rows FROM pg_class WHERE oid = ${table}::regclass`
+  const percent = rows > 1000 ? (1000 / rows) * 100 : 100
+  const [{ bytes }] = await sql.unsafe<{ bytes: number | null }[]>(
+    `SELECT avg(octet_length(data::text))::float8 AS bytes FROM (SELECT data FROM ${table} TABLESAMPLE SYSTEM (${percent}) LIMIT 300) s`
+  )
+  // reltuples is -1 until the table is first analyzed: size it as a full sample.
+  const sampled = rows < 0 ? 300 * DEFAULT_TARGET : Math.min(rows, 300 * DEFAULT_TARGET)
+  if (!bytes || sampled * bytes <= ANALYZE_SAMPLE_BYTES) return -1
+  return Math.max(1, Math.floor(ANALYZE_SAMPLE_BYTES / (300 * bytes)))
+}
+
+async function setSampleTarget(database: string, collection: string, target: number) {
+  const table = qualifiedTableName(database, collection)
+  const schema = schemaName(database)
+  const targets = await sql<{ kind: string; name: string; attnum: number; current: number }[]>`
+    SELECT 'column' AS kind, attname AS name, attnum, attstattarget AS current
+      FROM pg_attribute WHERE attrelid = ${table}::regclass AND attnum > 0 AND NOT attisdropped
+    UNION ALL
+    SELECT 'index', c.relname, a.attnum, a.attstattarget
+      FROM pg_index i
+      JOIN pg_class c ON c.oid = i.indexrelid
+      JOIN pg_attribute a ON a.attrelid = i.indexrelid
+      WHERE i.indrelid = ${table}::regclass AND i.indkey[a.attnum - 1] = 0
+    UNION ALL
+    SELECT 'statistics', stxname, 0, stxstattarget FROM pg_statistic_ext WHERE stxrelid = ${table}::regclass
+  `
+  for (const t of targets) {
+    if (t.current === target) continue
+    const ddl = t.kind === 'column' ? `ALTER TABLE ${table} ALTER COLUMN "${t.name}" SET STATISTICS ${target}`
+      : t.kind === 'index' ? `ALTER INDEX ${schema}."${t.name}" ALTER COLUMN ${t.attnum} SET STATISTICS ${target}`
+      : `ALTER STATISTICS ${schema}."${t.name}" SET STATISTICS ${target}`
+    await sql.unsafe(ddl).catch((error) => console.error(`ezbase: setting statistics target on ${database}.${t.name} failed:`, error))
   }
 }
 
@@ -167,6 +216,7 @@ async function applyTo(database: string, collection: string) {
       AND NOT i.indisprimary AND NOT i.indisunique
   `
   const byName = new Map(existing.map((row) => [row.name, row]))
+  let built = false
 
   for (const def of wanted.values()) {
     const row = byName.get(def.name)
@@ -176,7 +226,7 @@ async function applyTo(database: string, collection: string) {
       if (row) await dropIndex(database, def.name)
       const t0 = Date.now()
       await sql.unsafe(`CREATE INDEX CONCURRENTLY IF NOT EXISTS "${def.name}" ON ${table} (${def.columns})${def.partial ? ` WHERE ${def.partial}` : ''}`)
-      await sql.unsafe(`ANALYZE ${table}`)
+      built = true
       console.log(`ezbase: built ${database}.${def.name} in ${Date.now() - t0}ms`)
     } catch (error) {
       console.error(`ezbase: building ${database}.${def.name} failed:`, error)
@@ -194,7 +244,10 @@ async function applyTo(database: string, collection: string) {
     }
   }
 
-  await syncStatistics(database, collection)
+  const added = await syncStatistics(database, collection)
+  const hasStatistics = statisticsFor(database, collection).size > 0
+  await setSampleTarget(database, collection, hasStatistics ? await sampleTarget(database, collection) : -1)
+  if (built || added) await sql.unsafe(`ANALYZE ${table}`)
 }
 
 async function databases(): Promise<string[]> {
@@ -226,6 +279,11 @@ function apply(target?: { database: string; collection: string }) {
   return chain
 }
 
+/** Re-applies indexes.json to one collection, e.g. after a restore filled it, so its statistics target fits its documents. */
+export function applyCollection(database: string, collection: string) {
+  return apply({ database, collection })
+}
+
 function setDeclared(next: { file: IndexesFile; present: boolean }) {
   declared = next.file
   managed = next.present
@@ -252,6 +310,7 @@ export async function loadIndexes() {
     if (declared.collections[collection]) apply({ database, collection })
   })
   apply()
+  setInterval(() => apply(), REAPPLY_MS)
 }
 
 export function watchIndexes() {
