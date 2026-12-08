@@ -215,23 +215,19 @@ async function ensureColdTable(database: string) {
       archived_at BIGINT NOT NULL
     )`)
   await sql.unsafe(`ALTER TABLE ${table} ALTER COLUMN payload SET STORAGE EXTERNAL, ALTER COLUMN ids SET STORAGE EXTERNAL`)
-  // New and rekeyed blocks go to each GIN index's pending list and merge in bulk; placing every
-  // id hash straight into a large index costs a random page read per hash. Passes flush the lists
-  // when done. Indexes created before this setting existed are switched once.
+  // Entries go straight into each GIN index. A pending list (fastupdate) makes inserts cheaper,
+  // but merging it holds up every id lookup meanwhile: on Aura dev, new-row writes waited up to
+  // 2 s while an archive or rekey ran. Indexes 1.27 created with a pending list are switched once.
   for (const index of ['_ezbase_cold_ids', '_ezbase_cold_keys']) {
-    await sql.unsafe(`CREATE INDEX IF NOT EXISTS "${index}" ON ${table} USING gin (${index.slice(13)}) WITH (fastupdate = on)`)
-    const [row] = await sql<{ on: boolean }[]>`
-      SELECT coalesce('fastupdate=on' = ANY(reloptions), false) AS on FROM pg_class WHERE oid = ${`${schemaName(database)}."${index}"`}::regclass`
-    if (!row.on) await sql.unsafe(`ALTER INDEX ${schemaName(database)}."${index}" SET (fastupdate = on)`)
+    const name = `${schemaName(database)}."${index}"`
+    await sql.unsafe(`CREATE INDEX IF NOT EXISTS "${index}" ON ${table} USING gin (${index.slice(13)}) WITH (fastupdate = off)`)
+    const [row] = await sql<{ off: boolean }[]>`SELECT coalesce('fastupdate=off' = ANY(reloptions), false) AS off FROM pg_class WHERE oid = ${name}::regclass`
+    if (!row.off) {
+      await sql.unsafe(`ALTER INDEX ${name} SET (fastupdate = off)`)
+      await sql.unsafe(`SELECT gin_clean_pending_list('${name.replace(/'/g, "''")}'::regclass)`)
+    }
   }
   ensuredTables.add(database)
-}
-
-/** Merges the GIN pending lists, so lookups between passes read only the indexes themselves. */
-async function flushColdIndexes(database: string) {
-  for (const index of ['_ezbase_cold_ids', '_ezbase_cold_keys']) {
-    await sql.unsafe(`SELECT gin_clean_pending_list('${schemaName(database).replace(/'/g, "''")}."${index}"'::regclass)`)
-  }
 }
 
 // ── Blocks ───────────────────────────────────────────────────────
@@ -272,7 +268,7 @@ async function compress(raw: Buffer): Promise<{ payload: Buffer; checksum: bigin
 
 /** A block's raw text, checked against its checksum and row count. */
 async function decodeRaw(block: { id: unknown; payload: Buffer; checksum: string | bigint; rows: number }): Promise<Buffer> {
-  const raw = Buffer.from(await Bun.zstdDecompress(block.payload))
+  const raw = await Bun.zstdDecompress(block.payload)
   if (BigInt.asIntN(64, BigInt(Bun.hash.xxHash64(raw))) !== BigInt(block.checksum)) {
     throw new Error(`cold block ${block.id} is corrupt (checksum mismatch)`)
   }
@@ -1019,19 +1015,41 @@ function lineFilter(scope: ColdScope): { test: (line: string) => boolean; needle
   return { test: (line) => tests.every((test) => test(line)), needles: first }
 }
 
-/** Loads blocks into a temp table, keeping only lines the scope's own conditions could select. */
-async function loadBlocks(
+/** Loads blocks into a temp table as text, keeping only lines the scope's own conditions could select. */
+async function loadBlocks(tx: Tx, database: string, scopes: ColdScope[], blocks: { id: string }[], name: string, budget: { left: number }): Promise<number> {
+  await createTemp(tx, name)
+  let rows = 0
+  await blockLines(tx, database, scopes, blocks, budget, async (lines) => {
+    rows += lines.length
+    await tx.unsafe(`INSERT INTO ${name} SELECT unnest($1::text[])`, [lines.map((block) => block.join('\n'))])
+  })
+  return rows
+}
+
+/** Parses blocks' lines that the scope's own conditions could select straight into a table of rows. */
+async function loadRows(tx: Tx, database: string, scopes: ColdScope[], blocks: { id: string }[], table: string, budget: { left: number }): Promise<number> {
+  let rows = 0
+  await blockLines(tx, database, scopes, blocks, budget, async (lines) => {
+    const parts = lines.flat().map(splitLine)
+    rows += parts.length
+    await tx.unsafe(
+      `INSERT INTO ${table} SELECT id, data::jsonb, created_at, updated_at FROM unnest($1::text[], $2::text[], $3::bigint[], $4::bigint[]) AS t(id, data, created_at, updated_at)`,
+      [parts.map((p) => p.id), parts.map((p) => p.data), parts.map((p) => String(p.created_at)), parts.map((p) => String(p.updated_at))] as any[]
+    )
+  })
+  return rows
+}
+
+/** Blocks' lines a scope could select, a few blocks at a time: fetched in one query, decompressed in parallel. */
+async function blockLines(
   tx: Tx,
   database: string,
   scopes: ColdScope[],
   blocks: { id: string }[],
-  name: string,
   budget: { left: number },
-  create = true
-): Promise<number> {
-  if (create) await createTemp(tx, name)
+  sink: (lines: string[][]) => Promise<void>
+) {
   const filter = scopes.length === 1 ? lineFilter(scopes[0]) : null
-  let rows = 0
   for (let i = 0; i < blocks.length; i += LOAD_PARALLEL) {
     const ids = blocks.slice(i, i + LOAD_PARALLEL).map((block) => block.id)
     const heads = await tx.unsafe<BlockHead[]>(`SELECT id, rows, checksum, raw_bytes FROM ${coldTable(database)} WHERE id = ANY($1::bigint[])`, [ids])
@@ -1046,23 +1064,20 @@ async function loadBlocks(
         heads.map(async (head) => [String(head.id), (await cached.get(String(head.id)))?.raw ?? (await decodeRaw({ ...head, payload: byId.get(String(head.id))! }))] as const)
       )
     )
-    const texts: string[] = []
+    const found: string[][] = []
     for (const id of ids) {
       const raw = raws.get(String(id))
       if (!raw) continue
       const lines = !filter ? splitRaw(raw) : filter.needles ? linesWith(raw, filter.needles).filter(filter.test) : splitRaw(raw).filter(filter.test)
       if (!lines.length) continue
-      const text = lines.join('\n')
-      budget.left -= text.length
+      for (const line of lines) budget.left -= line.length + 1
       if (budget.left < 0) {
         throw new ColdReadTooLarge('This read would unpack more cold rows than the disk has room for; narrow it with a created range or a declared equals field')
       }
-      texts.push(text)
-      rows += lines.length
+      found.push(lines)
     }
-    if (texts.length) await tx.unsafe(`INSERT INTO ${name} SELECT unnest($1::text[])`, [texts])
+    if (found.length) await sink(found)
   }
-  return rows
 }
 
 /**
@@ -1117,8 +1132,7 @@ export async function coldQuery<T>(
       // No hot row past the hot query's first offset+limit can reach the page, so those rows are
       // copied once and each round below reads one temp table instead of scanning the hot table again.
       // Without an offset they are the page just read, copied by id. Each round's cold rows are
-      // parsed once into the same table.
-      const temp = 'ezbase_cold_0'
+      // parsed straight into the same table.
       await tx.unsafe(`CREATE TEMP TABLE ezbase_hot (id text, data jsonb COMPRESSION lz4, created_at bigint, updated_at bigint) ON COMMIT DROP`)
       if (paged.offset === 0) {
         const ids = (page as unknown as { id: string }[]).map((row) => row.id)
@@ -1129,16 +1143,13 @@ export async function coldQuery<T>(
       }
       const source = `(SELECT id, data, created_at, updated_at FROM pg_temp.ezbase_hot) AS docs`
       const sources = new Map([[main, source]])
-      await createTemp(tx, temp)
       let blocks = 0
       let rows = 0
       let chunk = 1
       while (remaining.length) {
         const take = remaining.slice(0, chunk)
         chunk *= 2
-        rows += await loadBlocks(tx, database, group, take, temp, budget, false)
-        await tx.unsafe(`INSERT INTO ezbase_hot SELECT * FROM ${tempRows(temp)} AS cold`)
-        await tx.unsafe(`TRUNCATE ${temp}`)
+        rows += await loadRows(tx, database, group, take, 'ezbase_hot', budget)
         blocks += take.length
         ;({ query, params } = opts.build(sources))
         page = await opts.run(tx, query, params, blocks)
@@ -1302,7 +1313,6 @@ async function archive(database: string, collection: string, afterDays: number) 
   }
   lastPass.set(key, Date.now())
   if (moved) {
-    await flushColdIndexes(database)
     console.log(`ezbase: archived ${moved} rows of ${database}.${collection}`)
     await sql.unsafe(`VACUUM (ANALYZE) ${qualifiedTableName(database, collection)}`)
     await sql.unsafe(`ANALYZE ${coldTable(database)}`)
@@ -1382,7 +1392,6 @@ async function rekey(database: string, collection: string) {
   } finally {
     activity.delete(key)
   }
-  await flushColdIndexes(database)
   console.log(`ezbase: rekeyed ${stale.length} blocks of ${database}.${collection}`)
 }
 
@@ -1412,7 +1421,6 @@ async function thaw(database: string, collection: string) {
     if (activity.get(key)?.state === 'restoring') activity.delete(key)
   }
   if (moved) {
-    await flushColdIndexes(database)
     console.log(`ezbase: restored ${moved} cold rows of ${database}.${collection}`)
     await sql.unsafe(`ANALYZE ${qualifiedTableName(database, collection)}`)
   }
