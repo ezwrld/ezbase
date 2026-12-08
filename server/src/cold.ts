@@ -51,7 +51,7 @@ type Totals = { blocks: number; rows: number; bytes: number; rawBytes: number }
 const totals = new Map<string, Totals>()
 const declaredSince = new Map<string, number>()
 const lastPass = new Map<string, number>()
-type Activity = { state: 'archiving' | 'restoring' | 'waiting for index' | 'paused: disk full'; since: number }
+type Activity = { state: 'archiving' | 'restoring' | 'rekeying' | 'waiting for index' | 'paused: disk full'; since: number }
 const activity = new Map<string, Activity>()
 let chain: Promise<void> = Promise.resolve()
 
@@ -275,32 +275,59 @@ async function decode(block: { id: unknown; payload: Buffer; checksum: string | 
 const LINES_TO_ROWS = `SELECT j->>0 AS id, j->3 AS data, (j->>1)::bigint AS created_at, (j->>2)::bigint AS updated_at
   FROM (SELECT line::jsonb AS j FROM string_to_table($1, E'\\n') AS line) lines`
 
-/** Declared order-by fields of a collection; blocks record their min/max so ordered reads with a limit can skip them. */
-function boundFields(collection: string): string[] {
+/**
+ * What a collection's blocks record, from its indexes.json entries:
+ * - every value of each declared equality field, and of any other field with few values;
+ * - every combination of values of each declared multi-field equality set (gameId + marketType);
+ * - min/max of each declared order-by field, and per value of a declared single equality field
+ *   with few values in the block (marketType = "runline" → its own lastUpdatedAt range).
+ * Blocks carry a hash of this spec; blocks keyed under an older spec are rekeyed in the background.
+ */
+type KeySpec = { fields: string[]; composites: string[][]; orders: string[]; valueOrders: [string, string][]; marker: (collection: string) => string }
+
+function keySpec(collection: string): KeySpec {
   const fields = new Set<string>()
+  const composites = new Map<string, string[]>()
+  const orders = new Set<string>()
+  const valueOrders = new Map<string, [string, string]>()
   for (const index of getDeclaredIndexes().collections[collection]?.indexes ?? []) {
-    if (index.orderedBy && index.orderedBy !== 'created' && index.orderedBy !== 'updated') fields.add(index.orderedBy)
+    const equals = (index.equals ?? []).filter((field) => FIELD_RE.test(field))
+    for (const field of equals) fields.add(field)
+    if (equals.length > 1 && equals.length === (index.equals ?? []).length) {
+      const set = [...new Set(equals)].sort()
+      if (set.length > 1) composites.set(set.join(','), set)
+    }
+    const order = index.orderedBy
+    if (order && order !== 'created' && order !== 'updated') {
+      orders.add(order)
+      if (equals.length === 1 && (index.equals ?? []).length === 1) valueOrders.set(`${equals[0]}|${order}`, [equals[0], order])
+    }
   }
-  return [...fields]
+  const spec = {
+    fields: [...fields].sort(),
+    composites: [...composites.values()].sort((a, b) => a.join().localeCompare(b.join())),
+    orders: [...orders].sort(),
+    valueOrders: [...valueOrders.values()].sort((a, b) => a.join().localeCompare(b.join())),
+  }
+  const fingerprint = JSON.stringify({ v: 2, few: FEW_VALUES, ...spec })
+  return { ...spec, marker: (c: string) => hash64(`${c}\x1b${fingerprint}`) }
 }
 
-/** Top-level fields indexes.json queries by equality on a collection: their blocks list every value. */
-function keyFields(collection: string): string[] {
-  const fields = new Set<string>()
-  for (const index of getDeclaredIndexes().collections[collection]?.indexes ?? []) {
-    for (const field of index.equals ?? []) if (FIELD_RE.test(field)) fields.add(field)
-  }
-  return [...fields]
-}
+const compositeKey = (collection: string, set: string[], values: string[]) => hash64(`${collection}\x1d\x1c${set.join('\x1c')}\x1f${values.join('\x1c')}`)
+const compositeMarker = (collection: string, set: string[]) => hash64(`${collection}\x1d\x1c${set.join('\x1c')}\x1e`)
+const valueOrderKey = (field: string, value: string, order: string) => `${order}|${field}=${value}`
 
 /**
- * Keys a block answers `field == "value"` with: one hash per distinct string value of every
- * field indexes.json queries by equality and of every other field with few values, and a
- * wildcard hash for a field with too many values to list. A field absent from every row has
- * no key, since no row in the block can equal anything on it.
+ * Keys a block answers equality with: one hash per distinct string value of every declared
+ * equality field and of every other field with few values, a wildcard hash for a field with
+ * too many values to list, one hash per combination for each declared multi-field set (plus a
+ * marker that the set is listed), and the spec marker. A field absent from every row has no
+ * key, since no row in the block can equal anything on it.
  */
 function blockKeys(collection: string, lines: Line[]): string[] {
+  const spec = keySpec(collection)
   const values = new Map<string, Set<string>>()
+  const keys = new Set<string>()
   for (const line of lines) {
     const data = JSON.parse(line.data)
     if (typeof data !== 'object' || data === null || Array.isArray(data)) continue
@@ -310,13 +337,18 @@ function blockKeys(collection: string, lines: Line[]): string[] {
       if (!set) values.set(field, (set = new Set()))
       set.add(value)
     }
+    for (const set of spec.composites) {
+      const combo = set.map((field) => data[field])
+      if (combo.every((value) => typeof value === 'string')) keys.add(compositeKey(collection, set, combo as string[]))
+    }
   }
-  const full = new Set(keyFields(collection))
-  const keys = new Set<string>()
+  const full = new Set(spec.fields)
   for (const [field, set] of values) {
     if (set.size <= FEW_VALUES || full.has(field)) for (const value of set) keys.add(hash64(`${collection}\x1d${field}\x1f${value}`))
     else keys.add(hash64(`${collection}\x1d\x1e${field}`))
   }
+  for (const set of spec.composites) keys.add(compositeMarker(collection, set))
+  keys.add(spec.marker(collection))
   return [...keys]
 }
 
@@ -325,23 +357,30 @@ function hash64(text: string): string {
   return BigInt.asIntN(64, BigInt(`0x${createHash('md5').update(text, 'utf8').digest('hex').slice(0, 16)}`)).toString()
 }
 
-async function blockBounds(tx: Tx, database: string, collection: string, ids: string[]): Promise<Record<string, unknown>> {
-  const fields = boundFields(collection)
-  if (!fields.length) return {}
-  const parts = fields.map((field, i) => {
-    const v = `"v${i}"`
-    return `'${field}', jsonb_build_object(
+const boundSql = (v: string) => `jsonb_build_object(
       'min', (array_agg(${v} ORDER BY ${v} ASC) FILTER (WHERE ${v} IS NOT NULL))[1],
       'max', (array_agg(${v} ORDER BY ${v} DESC) FILTER (WHERE ${v} IS NOT NULL))[1],
       'nulls', coalesce(bool_or(${v} IS NULL), false))`
-  })
-  const columns = fields.map((field, i) => `${jsonPath(field)} AS "v${i}"`)
-  const [row] = await tx.unsafe<{ bounds: Record<string, unknown> }[]>(
-    `SELECT jsonb_build_object(${parts.join(', ')}) AS bounds
-     FROM (SELECT ${columns.join(', ')} FROM ${qualifiedTableName(database, collection)} WHERE id = ANY($1::text[])) s`,
-    [ids]
-  )
-  return row.bounds
+
+/** Order-by bounds over the rows `rows` (SQL yielding a `data` column), computed by Postgres so jsonb ordering is its own. */
+async function blockBounds(tx: Tx, collection: string, rows: string, params: unknown[]): Promise<Record<string, unknown>> {
+  const spec = keySpec(collection)
+  const bounds: Record<string, unknown> = {}
+  if (spec.orders.length) {
+    const parts = spec.orders.map((field, i) => `'${field}', ${boundSql(`"v${i}"`)}`)
+    const columns = spec.orders.map((field, i) => `${jsonPath(field)} AS "v${i}"`)
+    const [row] = await tx.unsafe<{ bounds: Record<string, unknown> }[]>(
+      `SELECT jsonb_build_object(${parts.join(', ')}) AS bounds FROM (SELECT ${columns.join(', ')} FROM ${rows}) s`, params as any[])
+    Object.assign(bounds, row.bounds)
+  }
+  for (const [field, order] of spec.valueOrders) {
+    const groups = await tx.unsafe<{ value: string; bound: unknown }[]>(
+      `SELECT value, ${boundSql('v')} AS bound FROM (SELECT data->>'${field}' AS value, ${jsonPath(order)} AS v FROM ${rows}
+         WHERE jsonb_typeof(data->'${field}') = 'string') s GROUP BY value LIMIT ${FEW_VALUES + 1}`, params as any[])
+    if (groups.length > FEW_VALUES) continue
+    for (const { value, bound } of groups) bounds[valueOrderKey(field, value, order)] = bound
+  }
+  return bounds
 }
 
 /**
@@ -387,7 +426,7 @@ async function archiveBlock(
     const { payload, checksum } = await compress(rawBuf)
     const ids = lines.map((line) => line.id)
     const keys = blockKeys(collection, lines)
-    const bounds = await blockBounds(tx, database, collection, ids)
+    const bounds = await blockBounds(tx, collection, `(SELECT data FROM ${hot} WHERE id = ANY($1::text[])) rows`, [ids])
     const created = lines.map((line) => Number(line.created_at))
     const updated = lines.map((line) => Number(line.updated_at))
 
@@ -608,14 +647,59 @@ function prune(scope: ColdScope, params: unknown[]): string[] {
     if (f.values?.length) keyed(f.field, f.values)
     else if (!f.values && f.value !== null) keyed(f.field, [f.value])
   }
+  // A declared multi-field set the query pins down: the block must hold a row with that combination,
+  // unless it was keyed before the set was declared.
+  const pinned = equalityValues(scope)
+  for (const set of keySpec(scope.collection).composites) {
+    if (!set.every((field) => pinned.has(field))) continue
+    let combos: string[][] = [[]]
+    for (const field of set) combos = combos.flatMap((combo) => pinned.get(field)!.map((value) => [...combo, value]))
+    if (combos.length > 256) continue
+    const hashes = combos.map((combo) => {
+      params.push(compositeKey(scope.collection, set, combo))
+      return `$${params.length}::bigint`
+    })
+    params.push(compositeMarker(scope.collection, set))
+    preds.push(`(keys && ARRAY[${hashes.join(', ')}] OR NOT keys @> ARRAY[$${params.length}::bigint])`)
+  }
   return preds
+}
+
+/** Top-level fields a scope pins to string values: `==` and `in` clauses and rule filters. */
+function equalityValues(scope: ColdScope): Map<string, string[]> {
+  const pinned = new Map<string, string[]>()
+  const pin = (field: string, values: string[]) => {
+    const prev = pinned.get(field)
+    pinned.set(field, prev ? prev.filter((value) => values.includes(value)) : values)
+  }
+  for (const [field, op, value] of scope.wheres) {
+    if (!FIELD_RE.test(field)) continue
+    if (op === '==' && typeof value === 'string') pin(field, [value])
+    else if (op === 'in' && Array.isArray(value) && value.length && value.every((v) => typeof v === 'string')) pin(field, value as string[])
+  }
+  for (const f of scope.filters ?? []) {
+    if (!FIELD_RE.test(f.field)) continue
+    if (f.values?.length) pin(f.field, f.values)
+    else if (!f.values && f.value !== null) pin(f.field, [f.value])
+  }
+  return pinned
+}
+
+/** The per-value bound key a block may hold for this scope's order: `lastUpdatedAt|marketType=runline`. */
+function valueBoundKey(scope: ColdScope, order: ColdOrder): string | null {
+  const pinned = equalityValues(scope)
+  for (const [field, orderField] of keySpec(scope.collection).valueOrders) {
+    const values = pinned.get(field)
+    if (orderField === order.field && values?.length === 1) return valueOrderKey(field, values[0], orderField)
+  }
+  return null
 }
 
 /**
  * A block whose rows all sort after the last row of a full hot page cannot change that page.
  * Ties are kept. Postgres puts missing values first in descending order and last in ascending.
  */
-function boundaryPredicate(source: string, order: ColdOrder, lastId: string, params: unknown[]): string {
+function boundaryPredicate(source: string, order: ColdOrder, lastId: string, params: unknown[], valueKey: string | null): string {
   params.push(lastId)
   const idParam = `$${params.length}`
   const last = (expr: string) => `(SELECT ${expr} FROM ${source} WHERE id = ${idParam} LIMIT 1)`
@@ -623,32 +707,39 @@ function boundaryPredicate(source: string, order: ColdOrder, lastId: string, par
     const col = order.field === 'created' ? 'created_at' : 'updated_at'
     return order.desc ? `${order.field}_max >= ${last(col)}` : `${order.field}_min <= ${last(col)}`
   }
-  params.push(order.field)
-  const f = `$${params.length}::text`
+  const b = boundExpr(order, params, valueKey)
   const v = last(jsonPath(order.field))
   return order.desc
-    ? `(NOT bounds ? ${f} OR (bounds->${f}->>'nulls')::boolean OR (bounds->${f}->'max') >= ${v})`
-    : `(NOT bounds ? ${f} OR ${v} IS NULL OR (bounds->${f}->'min') <= ${v})`
+    ? `(${b} IS NULL OR (${b}->>'nulls')::boolean OR (${b}->'max') >= ${v})`
+    : `(${b} IS NULL OR ${v} IS NULL OR (${b}->'min') <= ${v})`
+}
+
+/** A block's bounds for the order field: its per-value bounds when it has them, else the block-wide ones. */
+function boundExpr(order: ColdOrder, params: unknown[], valueKey: string | null): string {
+  params.push(order.field)
+  const f = `bounds->$${params.length}::text`
+  if (!valueKey) return `(${f})`
+  params.push(valueKey)
+  return `coalesce(bounds->$${params.length}::text, ${f})`
 }
 
 /** Blocks in the order their rows can first appear in a query ordered by `order`. */
-function blockOrder(order: ColdOrder | undefined, params: unknown[]): string {
+function blockOrder(order: ColdOrder | undefined, params: unknown[], valueKey: string | null): string {
   if (!order) return 'id'
   if (order.field === 'created' || order.field === 'updated') {
     return order.desc ? `${order.field}_max DESC, id` : `${order.field}_min ASC, id`
   }
-  params.push(order.field)
-  const f = `$${params.length}::text`
+  const b = boundExpr(order, params, valueKey)
   return order.desc
-    ? `(bounds->${f}) IS NOT NULL, (bounds->${f}->>'nulls')::boolean DESC, (bounds->${f}->'max') DESC, id`
-    : `(bounds->${f}->'min') ASC NULLS FIRST, id`
+    ? `${b} IS NOT NULL, (${b}->>'nulls')::boolean DESC, (${b}->'max') DESC, id`
+    : `(${b}->'min') ASC NULLS FIRST, id`
 }
 
 async function candidates(
   tx: Tx,
   database: string,
   scopes: ColdScope[],
-  opts: { only?: string[]; order?: ColdOrder; boundary?: (params: unknown[]) => string } = {}
+  opts: { only?: string[]; order?: ColdOrder; valueKey?: string | null; boundary?: (params: unknown[]) => string } = {}
 ) {
   if (!(await hasColdTable(database))) return []
   const params: unknown[] = [scopes[0].collection]
@@ -662,7 +753,7 @@ async function candidates(
     where += ` AND id = ANY($${params.length}::bigint[])`
   }
   if (opts.boundary) where += ` AND ${opts.boundary(params)}`
-  const orderBy = blockOrder(opts.order, params)
+  const orderBy = blockOrder(opts.order, params, opts.valueKey ?? null)
   return viaIndex<{ id: string; rows: number }[]>(tx, `SELECT id, rows FROM ${coldTable(database)} WHERE ${where} ORDER BY ${orderBy}`, params)
 }
 
@@ -801,12 +892,14 @@ export async function coldQuery<T>(
     if (paged && found.size === 0) {
       const group = groups.get(main)!
       const hotTable = qualifiedTableName(database, main)
+      const valueKey = group.length === 1 ? valueBoundKey(group[0], paged.order) : null
       let { query, params } = opts.build()
       let page = await opts.run(tx, query, params, 0)
       let last = lastOf(page)
       let remaining: { id: string; rows: number }[] = await candidates(tx, database, group, {
         order: paged.order,
-        boundary: last === null ? undefined : (p) => boundaryPredicate(hotTable, paged.order, last!, p),
+        valueKey,
+        boundary: last === null ? undefined : (p) => boundaryPredicate(hotTable, paged.order, last!, p, valueKey),
       })
       if (!remaining.length) return { result: page, cold: info(0, 0) }
       // No hot row past the hot query's first offset+limit can reach the page, so those rows are
@@ -842,7 +935,8 @@ export async function coldQuery<T>(
           : await candidates(tx, database, group, {
               only: rest.map((b) => b.id),
               order: paged.order,
-              boundary: (p) => boundaryPredicate(source, paged.order, last!, p),
+              valueKey,
+              boundary: (p) => boundaryPredicate(source, paged.order, last!, p, valueKey),
             })
       }
       return { result: page, cold: info(blocks, rows) }
@@ -971,6 +1065,7 @@ async function archive(database: string, collection: string, afterDays: number) 
     return
   }
   await ensureColdTable(database)
+  await rekey(database, collection)
   const cutoff = Date.now() - afterDays * DAY_MS
   activity.set(key, { state: 'archiving', since: Date.now() })
   const [{ rows: hotBefore }] = await sql<{ rows: number }[]>`SELECT greatest(reltuples, 0)::float8 AS rows FROM pg_class WHERE oid = ${qualifiedTableName(database, collection)}::regclass`
@@ -1030,6 +1125,47 @@ async function reindex(database: string, collection: string) {
     }
   }
   if (before) console.log(`ezbase: rebuilt ${database}.${collection} indexes: ${before} → ${after} bytes`)
+}
+
+/** An encoded line back into its parts, with the document left as Postgres' text. */
+function splitLine(line: string): Line {
+  const idEnd = lineIdEnd(line)
+  const afterCreated = line.indexOf(',', idEnd + 1)
+  const afterUpdated = line.indexOf(',', afterCreated + 1)
+  return { id: JSON.parse(line.slice(1, idEnd)), created_at: line.slice(idEnd + 1, afterCreated), updated_at: line.slice(afterCreated + 1, afterUpdated), data: line.slice(afterUpdated + 1, -1) }
+}
+
+/**
+ * Brings blocks keyed under an older indexes.json up to the current key spec: keys from the
+ * block's own rows, bounds computed by Postgres over them. Rows and payload are untouched.
+ */
+async function rekey(database: string, collection: string) {
+  const key = keyOf(database, collection)
+  const marker = keySpec(collection).marker(collection)
+  const stale = await sql.unsafe<{ id: string }[]>(
+    `SELECT id FROM ${coldTable(database)} WHERE collection = $1 AND NOT keys @> ARRAY[$2::bigint] ORDER BY id`, [collection, marker])
+  if (!stale.length) return
+  activity.set(key, { state: 'rekeying', since: Date.now() })
+  try {
+    for (const { id } of stale) {
+      const t0 = performance.now()
+      await sql.begin(async (tx) => {
+        const [block] = await tx.unsafe<BlockRef[]>(`SELECT id, rows, checksum, payload FROM ${coldTable(database)} WHERE id = $1 FOR UPDATE SKIP LOCKED`, [id])
+        if (!block) return
+        const lines = await decode(block)
+        await createTemp(tx, 'ezbase_rekey')
+        await tx.unsafe(`INSERT INTO ezbase_rekey VALUES ($1)`, [lines.join('\n')])
+        const keys = blockKeys(collection, lines.map(splitLine))
+        const bounds = await blockBounds(tx, collection, `${tempRows('ezbase_rekey')} rows`, [])
+        await tx.unsafe(`UPDATE ${coldTable(database)} SET keys = $2::bigint[], bounds = $3::jsonb WHERE id = $1`, [id, keys, bounds] as any[])
+      })
+      await sleep(Math.max(20, performance.now() - t0))
+    }
+  } finally {
+    activity.delete(key)
+  }
+  await flushColdIndexes(database)
+  console.log(`ezbase: rekeyed ${stale.length} blocks of ${database}.${collection}`)
 }
 
 async function thaw(database: string, collection: string) {
