@@ -912,7 +912,7 @@ export async function coldQuery<T>(
         await tx.unsafe(`INSERT INTO ezbase_hot SELECT id, data, created_at, updated_at FROM ${hotTable} WHERE id = ANY($1::text[])`, [ids])
       } else {
         const top = paged.top()
-        await tx.unsafe(`INSERT INTO ezbase_hot SELECT id, data, created_at, updated_at FROM (${top.query}) top`, top.params as any[])
+        await tx.unsafe(`INSERT INTO ezbase_hot SELECT id, data::jsonb, created_at, updated_at FROM (${top.query}) top`, top.params as any[])
       }
       const source = `(SELECT id, data, created_at, updated_at FROM pg_temp.ezbase_hot UNION ALL SELECT * FROM ${tempRows(temp)} AS cold) AS docs`
       const sources = new Map([[main, source]])

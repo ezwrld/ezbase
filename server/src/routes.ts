@@ -54,6 +54,29 @@ function formatDoc(row: Record<string, unknown>) {
   }
 }
 
+/** A list row, whose data is already JSON text, as the document's JSON. */
+function docJson(row: Record<string, unknown>): string {
+  return `{"id":${JSON.stringify(row.id)},"data":${row.data},"created":${Number(row.created_at)},"updated":${Number(row.updated_at)}}`
+}
+
+/** A list read's rows as a JSON array body, encoded about 1 MB at a time and released as they go out. */
+function jsonArrayBody(rows: Record<string, unknown>[]): ReadableStream<Uint8Array> {
+  const encoder = new TextEncoder()
+  let i = 0
+  return new ReadableStream({
+    pull(controller) {
+      let chunk = i === 0 ? '[' : ''
+      while (i < rows.length && chunk.length < 1 << 20) {
+        chunk += (i === 0 ? '' : ',') + docJson(rows[i])
+        rows[i++] = undefined as never
+      }
+      if (i >= rows.length) chunk += ']'
+      controller.enqueue(encoder.encode(chunk))
+      if (i >= rows.length) controller.close()
+    },
+  })
+}
+
 export function documentEtag(updated: number): string {
   return `"${updated}"`
 }
@@ -268,7 +291,7 @@ function streamJsonArray(batches: Batches, onDone: (ms: number) => void): Readab
       }
       let chunk = ''
       for (const row of value) {
-        chunk += (first ? '' : ',') + JSON.stringify(formatDoc(row))
+        chunk += (first ? '' : ',') + docJson(row)
         first = false
       }
       controller.enqueue(encoder.encode(chunk))
@@ -400,8 +423,8 @@ function collectionRoutes(getDatabase: (c: Context) => string) {
       return c.json({ error: error instanceof Error ? error.message : 'Invalid query' }, 400)
     }
 
-    const snapshot = async (): Promise<{ docs: ReturnType<typeof formatDoc>[] } | { error: string }> => {
-      if (!(await collectionExists(database, collection))) return { docs: [] }
+    const snapshot = async (): Promise<{ docs: string } | { error: string }> => {
+      if (!(await collectionExists(database, collection))) return { docs: '[]' }
       const build = (sources?: Map<string, string>) =>
         prepareQuery(database, collection, whereParam, orderBy, order, limitParam, docFilters, offsetParam, fields, subqueries, false, sources)
       const { query, params, cap, unserved, limitRows } = build()
@@ -421,7 +444,7 @@ function collectionRoutes(getDatabase: (c: Context) => string) {
         : await sql.unsafe(query, params as any[])
       recordUnserved(database, collection, unserved, performance.now() - t0)
       const truncated = truncationError(rows.length, cap)
-      return truncated ? { error: truncated } : { docs: rows.map(formatDoc) }
+      return truncated ? { error: truncated } : { docs: `[${rows.map(docJson).join(',')}]` }
     }
 
     const first = await snapshot()
@@ -436,7 +459,7 @@ function collectionRoutes(getDatabase: (c: Context) => string) {
           await stream.close()
           return
         }
-        await stream.writeSSE({ event: 'snapshot', data: JSON.stringify(result.docs) })
+        await stream.writeSSE({ event: 'snapshot', data: result.docs })
       }
 
       await send(first)
@@ -646,7 +669,7 @@ function collectionRoutes(getDatabase: (c: Context) => string) {
     }
     const truncated = truncationError(rows.length, cap)
     if (truncated) return c.json({ error: truncated }, 400)
-    return c.json(rows.map(formatDoc))
+    return c.body(jsonArrayBody(rows), 200, { 'Content-Type': 'application/json; charset=utf-8' })
   })
 
   app.post('/collections/:collection/aggregate', async (c) => {
