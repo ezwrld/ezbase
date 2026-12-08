@@ -232,7 +232,7 @@ SAMPLER=
 ANALYZES=$(psql -c "SELECT autoanalyze_count FROM pg_stat_user_tables WHERE relid = 'db_default.col_games'::regclass")
 OOM=$(docker exec "$NAME" sh -c "grep '^oom_kill ' /sys/fs/cgroup/memory.events | cut -d' ' -f2")
 # The API's own peak RSS since boot: its spikes last under a second, shorter than the samples.
-API_PEAK=$(docker exec "$NAME" bash -c 'for p in /proc/[0-9]*; do [ "$(cat $p/comm)" = bun ] && awk "/^VmHWM/ {print int(\$2 / 1024)}" $p/status; done')
+API_PEAK=$(docker exec "$NAME" bash -c 'for p in /proc/[0-9]*; do if [ "$(cat $p/comm)" = bun ]; then awk "/^VmHWM/ {print int(\$2 / 1024)}" $p/status; fi; done')
 read -r PG_MAX API_START API_END <<<"$(awk -F, -v n="$(wc -l < "$CSV")" '
   { if ($4 > pg) pg = $4 }
   NR <= 30 { s += $3; sn++ } NR > n - 30 { e += $3; en++ }
