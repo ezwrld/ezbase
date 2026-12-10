@@ -688,7 +688,7 @@ export async function takeCold(
   ids: string[],
   mode: 'thaw' | 'remove' | 'peek'
 ): Promise<ColdRow[]> {
-  if (!ids.length || !(await hasColdTable(database))) return []
+  if (!ids.length || !(await hasColdTable(database, tx))) return []
   if (mode === 'peek') return peekCold(tx, database, collection, ids)
   const blocks = await viaIndex<BlockRef[]>(
     tx,
@@ -756,9 +756,14 @@ function adjustTotals(database: string, collection: string, blocks: number, rows
 
 const existingTables = new Set<string>()
 
-async function hasColdTable(database: string): Promise<boolean> {
+/**
+ * Whether the database has a block table. Inside a transaction, pass it: a pooled query there
+ * waits for a second connection, and when every connection holds such a transaction none comes
+ * (saves hung for minutes between declaring a collection and its first pass).
+ */
+async function hasColdTable(database: string, q: Tx | typeof sql = sql): Promise<boolean> {
   if (ensuredTables.has(database) || existingTables.has(database)) return true
-  const [row] = await sql<{ exists: boolean }[]>`SELECT to_regclass(${coldTable(database)}) IS NOT NULL AS exists`
+  const [row] = await q.unsafe<{ exists: boolean }[]>(`SELECT to_regclass($1) IS NOT NULL AS exists`, [coldTable(database)])
   if (row.exists) existingTables.add(database)
   return row.exists
 }
@@ -968,7 +973,7 @@ async function candidates(
   scopes: ColdScope[],
   opts: { only?: string[]; order?: ColdOrder; valueKey?: string | null; boundary?: (params: unknown[]) => string } = {}
 ) {
-  if (!(await hasColdTable(database))) return []
+  if (!(await hasColdTable(database, tx))) return []
   const params: unknown[] = [scopes[0].collection]
   const alternatives = scopes.map((scope) => {
     const preds = prune(scope, params)
@@ -1282,7 +1287,7 @@ export async function deleteColdWhere(
 
 /** Every cold row of a collection that is not also hot, as backup JSONL lines, read in the caller's snapshot. */
 export async function* coldBackupLines(tx: Tx, database: string, collection: string): AsyncGenerator<string> {
-  if (!(await hasColdTable(database))) return
+  if (!(await hasColdTable(database, tx))) return
   const ids = await tx.unsafe<{ id: string }[]>(`SELECT id FROM ${coldTable(database)} WHERE collection = $1 ORDER BY id`, [collection])
   for (const { id } of ids) {
     const [block] = await tx.unsafe<BlockRef[]>(`SELECT id, rows, checksum, payload FROM ${coldTable(database)} WHERE id = $1`, [id])
