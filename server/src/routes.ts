@@ -803,20 +803,15 @@ function collectionRoutes(getDatabase: (c: Context) => string) {
       DO UPDATE SET data = EXCLUDED.data, updated_at = EXCLUDED.updated_at
       RETURNING *, (xmax = 0) AS is_new
     `
-    // On a collection with cold rows the write replaces a cold copy in the same transaction. The cold
-    // copy is taken before the hot row, the order a restore to hot locks them in, so the two never
-    // deadlock; a new row checks again after the insert, which finds a row archived while it waited.
-    const rows = !coldEnabled(database, collection)
-      ? await upsert(sql)
-      : await sql.begin(async (trx) => {
-          const tx = trx as unknown as typeof sql
-          let [cold] = await takeCold(trx, database, collection, [id], 'remove')
-          const inserted = await upsert(tx)
-          if (!inserted[0].is_new) return inserted
-          cold ??= (await takeCold(trx, database, collection, [id], 'remove'))[0]
-          if (!cold) return inserted
-          return tx`UPDATE ${table} SET created_at = ${cold.created_at} WHERE id = ${id} RETURNING *, false AS is_new`
-        })
+    // A new row on a collection with cold rows may replace a cold one. The hot row commits first, so
+    // a restore to hot that holds the block finds it and keeps it instead of waiting on it, and the
+    // cold copy goes after; reads in between already return the hot copy. Updates of hot rows, most
+    // writes, cost nothing extra.
+    let rows = await upsert(sql)
+    if (rows[0].is_new && coldEnabled(database, collection)) {
+      const [cold] = await sql.begin((trx) => takeCold(trx, database, collection, [id], 'remove'))
+      if (cold) rows = await sql`UPDATE ${table} SET created_at = ${cold.created_at} WHERE id = ${id} RETURNING *, false AS is_new`
+    }
 
     const doc = formatDoc(rows[0])
     const type = rows[0].is_new ? 'added' : 'modified'
@@ -973,18 +968,16 @@ function collectionRoutes(getDatabase: (c: Context) => string) {
       }
     }
 
-    const remove = (tx: typeof sql) => tx`
+    const rows = await sql`
       DELETE FROM ${table} WHERE id = ${id}
       RETURNING id
     `
-    // On a collection with cold rows the hot and cold copies go together, cold first like every write.
-    const rows = !coldEnabled(database, collection)
-      ? await remove(sql)
-      : await sql.begin(async (trx) => {
-          const cold = await takeCold(trx, database, collection, [id], 'remove')
-          const hot = await remove(trx as unknown as typeof sql)
-          return hot.length || !cold.length ? hot : [{ id }]
-        })
+    // On a collection with cold rows a cold copy goes too: the row's own if it was cold, or one left
+    // behind next to the hot row.
+    if (coldEnabled(database, collection)) {
+      const cold = await sql.begin((trx) => takeCold(trx, database, collection, [id], 'remove'))
+      if (cold.length && !rows.length) rows.push({ id })
+    }
 
     if (rows.length === 0) {
       return c.json({ error: 'Document not found' }, 404)
