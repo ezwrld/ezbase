@@ -585,6 +585,7 @@ async function archiveBlock(
 ): Promise<{ rows: number; bytes: number; raw: number; last: { created: string; id: string } } | null> {
   const hot = qualifiedTableName(database, collection)
   return sql.begin(async (tx) => {
+    await tx.unsafe(`SET LOCAL backend_flush_after = '256kB'`)
     const lines: Line[] = []
     let raw = 0
     let cursor = after
@@ -1365,7 +1366,9 @@ async function archive(database: string, collection: string, afterDays: number) 
       moved += block.rows
       const t = totals.get(key) ?? { blocks: 0, rows: 0, bytes: 0, rawBytes: 0 }
       totals.set(key, { blocks: t.blocks + 1, rows: t.rows + block.rows, bytes: t.bytes + block.bytes, rawBytes: t.rawBytes + block.raw })
-      await sleep(Math.max(20, performance.now() - t0))
+      // Two thirds of the time idle: archiving dirties every page it empties, and that write-back
+      // competes with saves for the disk.
+      await sleep(Math.max(20, 2 * (performance.now() - t0)))
     }
   } finally {
     activity.delete(key)
@@ -1373,10 +1376,12 @@ async function archive(database: string, collection: string, afterDays: number) 
   lastPass.set(key, Date.now())
   if (moved) {
     console.log(`ezbase: archived ${moved} rows of ${database}.${collection}`)
-    // Autovacuum, which is throttled, clears the moved rows' old versions. An unthrottled VACUUM here
-    // wrote WAL so fast that every commit queued behind its flushes: saves took 0.6–1.8 s while it ran.
+    // The moved rows' space is vacuumed here, before the next collection starts, at a fifth of
+    // autovacuum's pace and with its writes flushed as it goes. Unthrottled, or overlapping the
+    // autovacuums of several freshly archived tables, the write-back held every commit behind it.
     await maintenance(async (conn) => {
-      await conn.unsafe(`ANALYZE ${qualifiedTableName(database, collection)}`)
+      await conn.unsafe(`SET vacuum_cost_delay = '10ms'; SET vacuum_cost_limit = 200; SET backend_flush_after = '256kB'`)
+      await conn.unsafe(`VACUUM (ANALYZE) ${qualifiedTableName(database, collection)}`)
       await conn.unsafe(`ANALYZE ${coldTable(database)}`)
       if (moved >= hotBefore * REINDEX_FRACTION) await reindex(conn, database, collection)
     })
@@ -1393,6 +1398,7 @@ async function maintenance<T>(fn: (conn: postgres.ReservedSql<{}>) => Promise<T>
   try {
     return await fn(conn)
   } finally {
+    await conn.unsafe('RESET ALL').catch(() => {})
     conn.release()
   }
 }
