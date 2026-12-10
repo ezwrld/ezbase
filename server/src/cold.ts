@@ -1365,9 +1365,9 @@ async function archive(database: string, collection: string, afterDays: number) 
       moved += block.rows
       const t = totals.get(key) ?? { blocks: 0, rows: 0, bytes: 0, rawBytes: 0 }
       totals.set(key, { blocks: t.blocks + 1, rows: t.rows + block.rows, bytes: t.bytes + block.bytes, rawBytes: t.rawBytes + block.raw })
-      // Two thirds of the time idle: archiving dirties every page it empties, and that write-back
-      // competes with saves for the disk.
-      await sleep(Math.max(20, 2 * (performance.now() - t0)))
+      // Nine tenths of the time idle: archiving dirties every page it empties, and the WAL it writes
+      // brings checkpoints closer, whose fsyncs saves then wait behind.
+      await sleep(Math.max(20, 9 * (performance.now() - t0)))
     }
   } finally {
     activity.delete(key)
