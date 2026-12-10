@@ -585,7 +585,6 @@ async function archiveBlock(
 ): Promise<{ rows: number; bytes: number; raw: number; last: { created: string; id: string } } | null> {
   const hot = qualifiedTableName(database, collection)
   return sql.begin(async (tx) => {
-    await tx.unsafe(`SET LOCAL backend_flush_after = '256kB'`)
     const lines: Line[] = []
     let raw = 0
     let cursor = after
@@ -1376,11 +1375,11 @@ async function archive(database: string, collection: string, afterDays: number) 
   lastPass.set(key, Date.now())
   if (moved) {
     console.log(`ezbase: archived ${moved} rows of ${database}.${collection}`)
-    // The moved rows' space is vacuumed here, before the next collection starts, at autovacuum's pace
-    // and with its writes flushed as it goes. Unthrottled, or overlapping the autovacuums of several
+    // The moved rows' space is vacuumed here, before the next collection starts, at autovacuum's pace.
+    // Unthrottled, or overlapping the autovacuums of several
     // freshly archived tables, the write-back held every commit behind it.
     await maintenance(async (conn) => {
-      await conn.unsafe(`SET vacuum_cost_delay = '2ms'; SET vacuum_cost_limit = 200; SET backend_flush_after = '256kB'`)
+      await conn.unsafe(`SET vacuum_cost_delay = '2ms'; SET vacuum_cost_limit = 200`)
       await conn.unsafe(`VACUUM (ANALYZE) ${qualifiedTableName(database, collection)}`)
       await conn.unsafe(`ANALYZE ${coldTable(database)}`)
       if (moved >= hotBefore * REINDEX_FRACTION) await reindex(conn, database, collection)
