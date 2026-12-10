@@ -1376,11 +1376,11 @@ async function archive(database: string, collection: string, afterDays: number) 
   lastPass.set(key, Date.now())
   if (moved) {
     console.log(`ezbase: archived ${moved} rows of ${database}.${collection}`)
-    // The moved rows' space is vacuumed here, before the next collection starts, at a fifth of
-    // autovacuum's pace and with its writes flushed as it goes. Unthrottled, or overlapping the
-    // autovacuums of several freshly archived tables, the write-back held every commit behind it.
+    // The moved rows' space is vacuumed here, before the next collection starts, at autovacuum's pace
+    // and with its writes flushed as it goes. Unthrottled, or overlapping the autovacuums of several
+    // freshly archived tables, the write-back held every commit behind it.
     await maintenance(async (conn) => {
-      await conn.unsafe(`SET vacuum_cost_delay = '10ms'; SET vacuum_cost_limit = 200; SET backend_flush_after = '256kB'`)
+      await conn.unsafe(`SET vacuum_cost_delay = '2ms'; SET vacuum_cost_limit = 200; SET backend_flush_after = '256kB'`)
       await conn.unsafe(`VACUUM (ANALYZE) ${qualifiedTableName(database, collection)}`)
       await conn.unsafe(`ANALYZE ${coldTable(database)}`)
       if (moved >= hotBefore * REINDEX_FRACTION) await reindex(conn, database, collection)
