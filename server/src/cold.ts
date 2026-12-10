@@ -1061,28 +1061,24 @@ async function loadBlocks(tx: Tx, database: string, scopes: ColdScope[], blocks:
   let rows = 0
   await blockLines(tx, database, scopes, blocks, budget, hot, async (lines) => {
     rows += lines.length
-    await tx.unsafe(`INSERT INTO ${name} SELECT unnest($1::text[])`, [lines.map((block) => block.join('\n'))])
+    await tx.unsafe(`INSERT INTO ${name} VALUES ($1)`, [lines.join('\n')])
   })
   return rows
 }
 
-/** Parses blocks' lines that the scope's own conditions could select straight into a table of rows. */
+/** Blocks' lines that the scope's own conditions could select, parsed by Postgres straight into a table of rows. */
 async function loadRows(tx: Tx, database: string, scopes: ColdScope[], blocks: { id: string }[], table: string, budget: { left: number }, hot: string): Promise<number> {
   let rows = 0
   await blockLines(tx, database, scopes, blocks, budget, hot, async (lines) => {
-    const parts = lines.flat().map(splitLine)
-    rows += parts.length
-    await tx.unsafe(
-      `INSERT INTO ${table} SELECT id, data::jsonb, created_at, updated_at FROM unnest($1::text[], $2::text[], $3::bigint[], $4::bigint[]) AS t(id, data, created_at, updated_at)`,
-      [parts.map((p) => p.id), parts.map((p) => p.data), parts.map((p) => String(p.created_at)), parts.map((p) => String(p.updated_at))] as any[]
-    )
+    rows += lines.length
+    await tx.unsafe(`INSERT INTO ${table} (id, data, created_at, updated_at) ${LINES_TO_ROWS}`, [lines.join('\n')])
   })
   return rows
 }
 
 /**
- * Blocks' lines a scope could select, a few blocks at a time: fetched in one query, decompressed in
- * parallel. With `hot` (the collection's table), a line whose id is also hot in this snapshot is
+ * Blocks' lines a scope could select: fetched and decompressed a few blocks at a time, handed on one
+ * block at a time. With `hot` (the collection's table), a line whose id is also hot in this snapshot is
  * dropped: a row both hot and cold reads as its hot copy, the newer one.
  */
 async function blockLines(
@@ -1092,7 +1088,7 @@ async function blockLines(
   blocks: { id: string }[],
   budget: { left: number },
   hot: string | null,
-  sink: (lines: string[][]) => Promise<void>
+  sink: (lines: string[]) => Promise<void>
 ) {
   const filter = scopes.length === 1 ? lineFilter(scopes[0]) : null
   for (let i = 0; i < blocks.length; i += LOAD_PARALLEL) {
@@ -1109,20 +1105,22 @@ async function blockLines(
         heads.map(async (head) => [String(head.id), (await cached.get(String(head.id)))?.raw ?? (await decodeRaw({ ...head, payload: byId.get(String(head.id))! }))] as const)
       )
     )
-    const found: string[][] = []
+    // One block at a time, yielding between them: up to 16 MB of text per block, and holding eight
+    // at once kept every other request on this server waiting (saves up to 390 ms behind one aggregate).
     for (const id of ids) {
+      await yieldToRequests()
       const raw = raws.get(String(id))
       if (!raw) continue
+      raws.delete(String(id))
       const lines = !filter ? splitRaw(raw) : filter.needles ? linesWith(raw, filter.needles).filter(filter.test) : splitRaw(raw).filter(filter.test)
       if (!lines.length) continue
       for (const line of lines) budget.left -= line.length + 1
       if (budget.left < 0) {
         throw new ColdReadTooLarge('This read would unpack more cold rows than the disk has room for; narrow it with a created range or a declared equals field')
       }
-      found.push(lines)
+      const [kept] = hot ? await withoutHot(tx, hot, [lines]) : [lines]
+      if (kept) await sink(kept)
     }
-    const kept = hot && found.length ? await withoutHot(tx, hot, found) : found
-    if (kept.length) await sink(kept)
   }
 }
 
@@ -1370,19 +1368,37 @@ async function archive(database: string, collection: string, afterDays: number) 
   lastPass.set(key, Date.now())
   if (moved) {
     console.log(`ezbase: archived ${moved} rows of ${database}.${collection}`)
-    await sql.unsafe(`VACUUM (ANALYZE) ${qualifiedTableName(database, collection)}`)
-    await sql.unsafe(`ANALYZE ${coldTable(database)}`)
-    if (moved >= hotBefore * REINDEX_FRACTION) await reindex(database, collection)
+    // Autovacuum, which is throttled, clears the moved rows' old versions. An unthrottled VACUUM here
+    // wrote WAL so fast that every commit queued behind its flushes: saves took 0.6–1.8 s while it ran.
+    await maintenance(async (conn) => {
+      await conn.unsafe(`ANALYZE ${qualifiedTableName(database, collection)}`)
+      await conn.unsafe(`ANALYZE ${coldTable(database)}`)
+      if (moved >= hotBefore * REINDEX_FRACTION) await reindex(conn, database, collection)
+    })
   }
 }
 
 /**
- * Rebuilds a collection's indexes after a pass took a large share of its rows. VACUUM only marks
- * their entries free for reuse; REINDEX CONCURRENTLY writes compact copies and returns the space
- * to the disk without blocking reads or writes.
+ * Runs long maintenance statements on a connection of their own. Once every pooled connection is
+ * busy, postgres.js queues new queries onto busy ones, so on the pool a save could wait out a whole
+ * REINDEX: under Aura's post-restart burst single saves waited 18–97 s behind them.
  */
-async function reindex(database: string, collection: string) {
-  const indexes = await sql<{ name: string; bytes: string }[]>`
+async function maintenance<T>(fn: (conn: postgres.ReservedSql<{}>) => Promise<T>): Promise<T> {
+  const conn = await sql.reserve()
+  try {
+    return await fn(conn)
+  } finally {
+    conn.release()
+  }
+}
+
+/**
+ * Rebuilds a collection's indexes after a pass took a large share of its rows. Deleted rows only
+ * free their index entries for reuse; REINDEX CONCURRENTLY writes compact copies and returns the
+ * space to the disk without blocking reads or writes.
+ */
+async function reindex(conn: postgres.ReservedSql<{}>, database: string, collection: string) {
+  const indexes = await conn<{ name: string; bytes: string }[]>`
     SELECT c.relname AS name, pg_relation_size(c.oid) AS bytes
     FROM pg_index i
     JOIN pg_class c ON c.oid = i.indexrelid
@@ -1395,14 +1411,14 @@ async function reindex(database: string, collection: string) {
   for (const { name, bytes } of indexes) {
     const index = `${schemaName(database)}."${name}"`
     try {
-      await sql.unsafe(`REINDEX INDEX CONCURRENTLY ${index}`)
-      const [row] = await sql<{ bytes: string }[]>`SELECT pg_relation_size(${index}::regclass) AS bytes`
+      await conn.unsafe(`REINDEX INDEX CONCURRENTLY ${index}`)
+      const [row] = await conn<{ bytes: string }[]>`SELECT pg_relation_size(${index}::regclass) AS bytes`
       before += Number(bytes)
       after += Number(row.bytes)
     } catch (error) {
       console.error(`ezbase: rebuilding ${database}.${name} failed:`, error)
       // A failed concurrent rebuild leaves an invalid copy that would only take space.
-      await sql.unsafe(`DROP INDEX CONCURRENTLY IF EXISTS ${schemaName(database)}."${name}_ccnew"`).catch(() => {})
+      await conn.unsafe(`DROP INDEX CONCURRENTLY IF EXISTS ${schemaName(database)}."${name}_ccnew"`).catch(() => {})
     }
   }
   if (before) console.log(`ezbase: rebuilt ${database}.${collection} indexes: ${before} → ${after} bytes`)
@@ -1478,7 +1494,7 @@ async function thaw(database: string, collection: string) {
   }
   if (moved) {
     console.log(`ezbase: restored ${moved} cold rows of ${database}.${collection}`)
-    await sql.unsafe(`ANALYZE ${qualifiedTableName(database, collection)}`)
+    await maintenance((conn) => conn.unsafe(`ANALYZE ${qualifiedTableName(database, collection)}`))
   }
 }
 
