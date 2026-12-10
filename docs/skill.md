@@ -351,6 +351,10 @@ realtime. Cold reads are slower; hot reads and writes are not.
 - Rows move a few thousand at a time, each block in one transaction (insert
   the block, delete the hot rows), so a crash loses or duplicates nothing.
 - Updating, replacing, or deleting a cold row brings it back hot first.
+- A row found both hot and cold (left by an interrupted restore on 1.27/1.28)
+  reads as its hot copy, the newer one, in every read and backup; deleting it
+  removes both copies; a restore to hot keeps the hot copy and counts it in
+  `GET /api/cold` → `conflicts: { rows, last }`, which survives restarts.
 - Taking a collection out of the file (or `PUT /api/cold/collections/:col`
   with `{ "afterDays": null }`) brings its rows back hot. `{ "collections": {} }`
   brings every row back hot. Without a `cold.json`, nothing moves.
@@ -1061,7 +1065,7 @@ Upload request: `POST` with `multipart/form-data`, field name `file`. Returns `F
 
 | Method | Path | Description |
 |--------|------|-------------|
-| GET | `/cold` | `cold.json`, writable flag, and every declared or cold-holding collection: hot rows/bytes, cold rows/blocks/bytes, state (`archiving`, `restoring`, `rekeying`, `waiting for index`, `paused: disk full`) |
+| GET | `/cold` | `cold.json`, writable flag, and every declared or cold-holding collection: hot rows/bytes, cold rows/blocks/bytes, `conflicts` (rows a restore to hot found already hot, and when), state (`archiving`, `restoring`, `rekeying`, `waiting for index`, `paused: disk full`) |
 | PUT | `/cold` | Replace `cold.json` (409 if read-only); `{ "collections": {} }` brings every row back hot |
 | PUT | `/cold/collections/:col` | `{ "afterDays": n }` or `{ "afterDays": null }` (back hot) |
 

@@ -803,15 +803,17 @@ function collectionRoutes(getDatabase: (c: Context) => string) {
       DO UPDATE SET data = EXCLUDED.data, updated_at = EXCLUDED.updated_at
       RETURNING *, (xmax = 0) AS is_new
     `
-    // A new row on a collection with cold rows may replace a cold one: checked before commit, so
-    // no reader sees both, and after the insert, so a row archived while it waited is found.
+    // On a collection with cold rows the write replaces a cold copy in the same transaction. The cold
+    // copy is taken before the hot row, the order a restore to hot locks them in, so the two never
+    // deadlock; a new row checks again after the insert, which finds a row archived while it waited.
     const rows = !coldEnabled(database, collection)
       ? await upsert(sql)
       : await sql.begin(async (trx) => {
           const tx = trx as unknown as typeof sql
+          let [cold] = await takeCold(trx, database, collection, [id], 'remove')
           const inserted = await upsert(tx)
           if (!inserted[0].is_new) return inserted
-          const [cold] = await takeCold(trx, database, collection, [id], 'remove')
+          cold ??= (await takeCold(trx, database, collection, [id], 'remove'))[0]
           if (!cold) return inserted
           return tx`UPDATE ${table} SET created_at = ${cold.created_at} WHERE id = ${id} RETURNING *, false AS is_new`
         })
@@ -936,8 +938,10 @@ function collectionRoutes(getDatabase: (c: Context) => string) {
           return [query.slice(query.indexOf(' WHERE ') + 7)]
         })
         const { query, params } = prepareDelete(database, collection, wheres, subqueries, cold.sources)
-        const hot = await tx.unsafe(query, params as any[])
-        return hot.count + cold.removed
+        const hot = (await tx.unsafe<{ id: string }[]>(`${query} RETURNING id`, params as any[])).map((row) => row.id)
+        // A row deleted hot that also had a cold copy loses that copy too.
+        const copies = await takeCold(tx, database, collection, hot, 'remove')
+        return new Set([...hot, ...cold.removed, ...copies.map((row) => row.id)]).size
       })
     } else {
       deleted = (await sql.unsafe(prepared.query, prepared.params as any[])).count
@@ -969,14 +973,18 @@ function collectionRoutes(getDatabase: (c: Context) => string) {
       }
     }
 
-    const rows = await sql`
+    const remove = (tx: typeof sql) => tx`
       DELETE FROM ${table} WHERE id = ${id}
       RETURNING id
     `
-    if (rows.length === 0 && coldEnabled(database, collection)) {
-      const removed = await sql.begin((trx) => takeCold(trx, database, collection, [id], 'remove'))
-      if (removed.length) rows.push({ id })
-    }
+    // On a collection with cold rows the hot and cold copies go together, cold first like every write.
+    const rows = !coldEnabled(database, collection)
+      ? await remove(sql)
+      : await sql.begin(async (trx) => {
+          const cold = await takeCold(trx, database, collection, [id], 'remove')
+          const hot = await remove(trx as unknown as typeof sql)
+          return hot.length || !cold.length ? hot : [{ id }]
+        })
 
     if (rows.length === 0) {
       return c.json({ error: 'Document not found' }, 404)

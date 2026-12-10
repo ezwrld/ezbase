@@ -53,6 +53,8 @@ let present = false
 
 type Totals = { blocks: number; rows: number; bytes: number; rawBytes: number }
 const totals = new Map<string, Totals>()
+type Conflicts = { rows: number; last: number | null }
+const conflicts = new Map<string, Conflicts>()
 const declaredSince = new Map<string, number>()
 const lastPass = new Map<string, number>()
 type Activity = { state: 'archiving' | 'restoring' | 'rekeying' | 'waiting for index' | 'paused: disk full'; since: number }
@@ -163,6 +165,7 @@ async function coldDatabases(): Promise<string[]> {
 
 async function refreshTotals() {
   const next = new Map<string, Totals>()
+  const nextConflicts = new Map<string, Conflicts>()
   for (const database of await coldDatabases()) {
     // Bytes are what a block costs on disk: payload, id and key lists, and its share of the GIN indexes by rows.
     const rows = await sql.unsafe<{ collection: string; blocks: string; rows: string; bytes: string; raw: string; share: string }[]>(
@@ -179,7 +182,14 @@ async function refreshTotals() {
         rawBytes: Number(row.raw),
       })
     }
+    const [log] = await sql<{ exists: boolean }[]>`SELECT to_regclass(${conflictTable(database)}) IS NOT NULL AS exists`
+    if (!log.exists) continue
+    for (const row of await sql.unsafe<{ collection: string; rows: string; last_at: string }[]>(`SELECT collection, rows, last_at FROM ${conflictTable(database)}`)) {
+      nextConflicts.set(keyOf(database, row.collection), { rows: Number(row.rows), last: Number(row.last_at) })
+    }
   }
+  conflicts.clear()
+  for (const [key, value] of nextConflicts) conflicts.set(key, value)
   // A process that just moved rows knows more than a snapshot taken before it did.
   for (const [key, value] of totals) if (value.blocks > 0 && !next.has(key) && activity.has(key)) next.set(key, value)
   totals.clear()
@@ -194,8 +204,33 @@ export function forgetDatabase(database: string) {
 
 const ensuredTables = new Set<string>()
 
+/**
+ * Creates the block table and its indexes once. On an existing table it only switches 1.27's
+ * pending-list indexes off: ALTER TABLE ... SET STORAGE and CREATE INDEX take locks that queue
+ * every write to the table behind whatever read is running on it.
+ */
 async function ensureColdTable(database: string) {
   if (ensuredTables.has(database)) return
+  const table = coldTable(database)
+  await sql.unsafe(`CREATE TABLE IF NOT EXISTS ${conflictTable(database)} (collection TEXT PRIMARY KEY, rows BIGINT NOT NULL, last_at BIGINT NOT NULL)`)
+  const [{ exists }] = await sql<{ exists: boolean }[]>`SELECT to_regclass(${table}) IS NOT NULL AS exists`
+  if (!exists) await createColdTable(database)
+  // Entries go straight into each GIN index. A pending list (fastupdate) makes inserts cheaper,
+  // but merging it holds up every id lookup meanwhile: on Aura dev, new-row writes waited up to
+  // 3 s while an archive or rekey ran. Indexes 1.27 and 1.28 created with a pending list are switched once.
+  for (const index of ['_ezbase_cold_ids', '_ezbase_cold_keys']) {
+    const name = `${schemaName(database)}."${index}"`
+    const [row] = await sql<{ off: boolean }[]>`SELECT coalesce('fastupdate=off' = ANY(reloptions), false) AS off FROM pg_class WHERE oid = to_regclass(${name})`
+    if (!row) await sql.unsafe(`CREATE INDEX IF NOT EXISTS "${index}" ON ${table} USING gin (${index.slice(13)}) WITH (fastupdate = off)`)
+    else if (!row.off) {
+      await sql.unsafe(`ALTER INDEX ${name} SET (fastupdate = off)`)
+      await sql.unsafe(`SELECT gin_clean_pending_list('${name.replace(/'/g, "''")}'::regclass)`)
+    }
+  }
+  ensuredTables.add(database)
+}
+
+async function createColdTable(database: string) {
   const table = coldTable(database)
   await sql.unsafe(`
     CREATE TABLE IF NOT EXISTS ${table} (
@@ -215,19 +250,18 @@ async function ensureColdTable(database: string) {
       archived_at BIGINT NOT NULL
     )`)
   await sql.unsafe(`ALTER TABLE ${table} ALTER COLUMN payload SET STORAGE EXTERNAL, ALTER COLUMN ids SET STORAGE EXTERNAL`)
-  // Entries go straight into each GIN index. A pending list (fastupdate) makes inserts cheaper,
-  // but merging it holds up every id lookup meanwhile: on Aura dev, new-row writes waited up to
-  // 2 s while an archive or rekey ran. Indexes 1.27 created with a pending list are switched once.
-  for (const index of ['_ezbase_cold_ids', '_ezbase_cold_keys']) {
-    const name = `${schemaName(database)}."${index}"`
-    await sql.unsafe(`CREATE INDEX IF NOT EXISTS "${index}" ON ${table} USING gin (${index.slice(13)}) WITH (fastupdate = off)`)
-    const [row] = await sql<{ off: boolean }[]>`SELECT coalesce('fastupdate=off' = ANY(reloptions), false) AS off FROM pg_class WHERE oid = ${name}::regclass`
-    if (!row.off) {
-      await sql.unsafe(`ALTER INDEX ${name} SET (fastupdate = off)`)
-      await sql.unsafe(`SELECT gin_clean_pending_list('${name.replace(/'/g, "''")}'::regclass)`)
-    }
-  }
-  ensuredTables.add(database)
+}
+
+/** Rows a restore found both hot and cold, per collection: the hot copy was kept. Survives restarts and recreated containers. */
+const conflictTable = (database: string) => `${schemaName(database)}."_ezbase_cold_conflicts"`
+
+async function recordConflicts(tx: Tx, database: string, collection: string, rows: number) {
+  if (!rows) return
+  await tx.unsafe(
+    `INSERT INTO ${conflictTable(database)} (collection, rows, last_at) VALUES ($1, $2, $3)
+     ON CONFLICT (collection) DO UPDATE SET rows = ${conflictTable(database)}.rows + EXCLUDED.rows, last_at = EXCLUDED.last_at`,
+    [collection, rows, Date.now()]
+  )
 }
 
 // ── Blocks ───────────────────────────────────────────────────────
@@ -673,11 +707,12 @@ export async function takeCold(
     if (!take.length) continue
     for (const line of take) found.push(parseLine(line))
     if (mode === 'thaw') {
-      await tx.unsafe(
+      const inserted = await tx.unsafe(
         `INSERT INTO ${qualifiedTableName(database, collection)} (id, data, created_at, updated_at)
          ${LINES_TO_ROWS} ON CONFLICT (id) DO NOTHING`,
         [take.join('\n')]
       )
+      await recordConflicts(tx, database, collection, take.length - inserted.count)
     }
     await rewriteBlock(tx, database, collection, block, keep)
     adjustTotals(database, collection, keep.length ? 0 : -1, -take.length)
@@ -728,11 +763,15 @@ async function hasColdTable(database: string): Promise<boolean> {
   return row.exists
 }
 
-/** Brings one whole block back hot. */
+/**
+ * Brings one whole block back hot. A row that is already hot keeps its hot copy, which is the newer
+ * one: every write lands hot. A block another transaction holds is waited for, not skipped, so
+ * null means the collection has no blocks left.
+ */
 async function thawBlock(database: string, collection: string): Promise<{ rows: number; conflicts: number } | null> {
   return sql.begin(async (tx) => {
     const [block] = await tx.unsafe<BlockRef[]>(
-      `SELECT id, rows, checksum, payload FROM ${coldTable(database)} WHERE collection = $1 ORDER BY id LIMIT 1 FOR UPDATE SKIP LOCKED`,
+      `SELECT id, rows, checksum, payload FROM ${coldTable(database)} WHERE collection = $1 ORDER BY id LIMIT 1 FOR UPDATE`,
       [collection]
     )
     if (!block) return null
@@ -744,6 +783,7 @@ async function thawBlock(database: string, collection: string): Promise<{ rows: 
       [lines.join('\n')]
     )
     await tx.unsafe(`DELETE FROM ${coldTable(database)} WHERE id = $1`, [block.id])
+    await recordConflicts(tx, database, collection, lines.length - inserted.count)
     return { rows: lines.length, conflicts: lines.length - inserted.count }
   })
 }
@@ -1016,10 +1056,10 @@ function lineFilter(scope: ColdScope): { test: (line: string) => boolean; needle
 }
 
 /** Loads blocks into a temp table as text, keeping only lines the scope's own conditions could select. */
-async function loadBlocks(tx: Tx, database: string, scopes: ColdScope[], blocks: { id: string }[], name: string, budget: { left: number }): Promise<number> {
+async function loadBlocks(tx: Tx, database: string, scopes: ColdScope[], blocks: { id: string }[], name: string, budget: { left: number }, hot: string | null): Promise<number> {
   await createTemp(tx, name)
   let rows = 0
-  await blockLines(tx, database, scopes, blocks, budget, async (lines) => {
+  await blockLines(tx, database, scopes, blocks, budget, hot, async (lines) => {
     rows += lines.length
     await tx.unsafe(`INSERT INTO ${name} SELECT unnest($1::text[])`, [lines.map((block) => block.join('\n'))])
   })
@@ -1027,9 +1067,9 @@ async function loadBlocks(tx: Tx, database: string, scopes: ColdScope[], blocks:
 }
 
 /** Parses blocks' lines that the scope's own conditions could select straight into a table of rows. */
-async function loadRows(tx: Tx, database: string, scopes: ColdScope[], blocks: { id: string }[], table: string, budget: { left: number }): Promise<number> {
+async function loadRows(tx: Tx, database: string, scopes: ColdScope[], blocks: { id: string }[], table: string, budget: { left: number }, hot: string): Promise<number> {
   let rows = 0
-  await blockLines(tx, database, scopes, blocks, budget, async (lines) => {
+  await blockLines(tx, database, scopes, blocks, budget, hot, async (lines) => {
     const parts = lines.flat().map(splitLine)
     rows += parts.length
     await tx.unsafe(
@@ -1040,13 +1080,18 @@ async function loadRows(tx: Tx, database: string, scopes: ColdScope[], blocks: {
   return rows
 }
 
-/** Blocks' lines a scope could select, a few blocks at a time: fetched in one query, decompressed in parallel. */
+/**
+ * Blocks' lines a scope could select, a few blocks at a time: fetched in one query, decompressed in
+ * parallel. With `hot` (the collection's table), a line whose id is also hot in this snapshot is
+ * dropped: a row both hot and cold reads as its hot copy, the newer one.
+ */
 async function blockLines(
   tx: Tx,
   database: string,
   scopes: ColdScope[],
   blocks: { id: string }[],
   budget: { left: number },
+  hot: string | null,
   sink: (lines: string[][]) => Promise<void>
 ) {
   const filter = scopes.length === 1 ? lineFilter(scopes[0]) : null
@@ -1076,8 +1121,17 @@ async function blockLines(
       }
       found.push(lines)
     }
-    if (found.length) await sink(found)
+    const kept = hot && found.length ? await withoutHot(tx, hot, found) : found
+    if (kept.length) await sink(kept)
   }
+}
+
+/** Lines whose id is not also in the hot table, in the caller's snapshot. */
+async function withoutHot(tx: Tx, hot: string, found: string[][]): Promise<string[][]> {
+  const rows = await tx.unsafe<{ id: string }[]>(`SELECT id FROM ${hot} WHERE id = ANY($1::text[])`, [found.flatMap((lines) => lines.map(lineId))])
+  if (!rows.length) return found
+  const both = new Set(rows.map((row) => row.id))
+  return found.map((lines) => lines.filter((line) => !both.has(lineId(line)))).filter((lines) => lines.length)
 }
 
 /**
@@ -1149,7 +1203,7 @@ export async function coldQuery<T>(
       while (remaining.length) {
         const take = remaining.slice(0, chunk)
         chunk *= 2
-        rows += await loadRows(tx, database, group, take, 'ezbase_hot', budget)
+        rows += await loadRows(tx, database, group, take, 'ezbase_hot', budget, hotTable)
         blocks += take.length
         ;({ query, params } = opts.build(sources))
         page = await opts.run(tx, query, params, blocks)
@@ -1182,7 +1236,7 @@ export async function coldQuery<T>(
     let n = 0
     for (const [collection, list] of found) {
       const name = `ezbase_cold_${n++}`
-      rows += await loadBlocks(tx, database, groups.get(collection)!, list, name, budget)
+      rows += await loadBlocks(tx, database, groups.get(collection)!, list, name, budget, qualifiedTableName(database, collection))
       blocks += list.length
       sources.set(collection, unionSource(database, collection, name))
     }
@@ -1194,7 +1248,7 @@ export async function coldQuery<T>(
 
 /**
  * Delete by query on a collection with cold rows: matching cold rows leave their blocks and
- * matching hot rows are deleted, in one transaction. Returns how many cold rows went.
+ * matching hot rows are deleted, in one transaction. Returns the ids of the cold rows that went.
  */
 export async function deleteColdWhere(
   tx: Tx,
@@ -1202,7 +1256,7 @@ export async function deleteColdWhere(
   collection: string,
   scopes: ColdScope[],
   predicates: (sources: Map<string, string>, params: unknown[]) => string[]
-): Promise<{ sources: Map<string, string>; removed: number }> {
+): Promise<{ sources: Map<string, string>; removed: string[] }> {
   const sources = new Map<string, string>()
   const groups = new Map<string, ColdScope[]>()
   for (const scope of scopes) groups.set(scope.collection, [...(groups.get(scope.collection) ?? []), scope])
@@ -1212,11 +1266,12 @@ export async function deleteColdWhere(
     const blocks = await candidates(tx, database, group)
     if (!blocks.length) continue
     const temp = `ezbase_cold_${n++}`
-    await loadBlocks(tx, database, name === collection ? [] : group, blocks, temp, tempBudget())
+    // The collection's own cold copies all load, so a row that is also hot loses both copies.
+    await loadBlocks(tx, database, name === collection ? [] : group, blocks, temp, tempBudget(), name === collection ? null : qualifiedTableName(database, name))
     sources.set(name, unionSource(database, name, temp))
     if (name === collection) mainTemp = temp
   }
-  if (!mainTemp) return { sources, removed: 0 }
+  if (!mainTemp) return { sources, removed: [] }
   const params: unknown[] = []
   const preds = predicates(sources, params)
   const matched = await tx.unsafe<{ id: string }[]>(
@@ -1224,17 +1279,18 @@ export async function deleteColdWhere(
     params as any[]
   )
   const removed = await takeCold(tx, database, collection, matched.map((row) => row.id), 'remove')
-  return { sources, removed: removed.length }
+  return { sources, removed: removed.map((row) => row.id) }
 }
 
-/** Every cold row of a collection as backup JSONL lines, read in the caller's snapshot. */
+/** Every cold row of a collection that is not also hot, as backup JSONL lines, read in the caller's snapshot. */
 export async function* coldBackupLines(tx: Tx, database: string, collection: string): AsyncGenerator<string> {
   if (!(await hasColdTable(database))) return
   const ids = await tx.unsafe<{ id: string }[]>(`SELECT id FROM ${coldTable(database)} WHERE collection = $1 ORDER BY id`, [collection])
   for (const { id } of ids) {
     const [block] = await tx.unsafe<BlockRef[]>(`SELECT id, rows, checksum, payload FROM ${coldTable(database)} WHERE id = $1`, [id])
     if (!block) continue
-    for (const line of await decode(block)) {
+    const [lines = []] = await withoutHot(tx, qualifiedTableName(database, collection), [await decode(block)])
+    for (const line of lines) {
       const idEnd = lineIdEnd(line)
       const afterCreated = line.indexOf(',', idEnd + 1)
       const afterUpdated = line.indexOf(',', afterCreated + 1)
@@ -1454,6 +1510,7 @@ export async function initCold() {
   if (next) setFile(next)
   // Rows declared before this process started have been cold-aware in every earlier process.
   for (const name of declaredSince.keys()) declaredSince.set(name, 0)
+  for (const database of await coldDatabases()) await ensureColdTable(database)
   await refreshTotals()
   const count = Object.keys(file.collections).length
   if (present) console.log(`ezbase: cold.json declares ${count} collection${count === 1 ? '' : 's'}`)
@@ -1496,6 +1553,7 @@ export type ColdStatus = {
   afterDays: number | null
   hot: { rows: number; bytes: number }
   cold: Totals
+  conflicts: Conflicts
   state: Activity['state'] | null
   lastPass: number | null
 }
@@ -1514,6 +1572,7 @@ export async function coldStatus(database: string, collection: string): Promise<
     afterDays: present ? file.collections[collection]?.afterDays ?? null : null,
     hot: { rows: Number(hot?.rows ?? 0), bytes: Number(hot?.bytes ?? 0) },
     cold: { ...cold },
+    conflicts: { ...(conflicts.get(key) ?? { rows: 0, last: null }) },
     state: activity.get(key)?.state ?? null,
     lastPass: lastPass.get(key) ?? null,
   }
@@ -1525,7 +1584,7 @@ export async function coldOverview(): Promise<ColdStatus[]> {
   const seen = new Set<string>()
   for (const { database, collection } of await collectionTables()) {
     const key = keyOf(database, collection)
-    if (!(present && file.collections[collection]) && !totals.has(key)) continue
+    if (!(present && file.collections[collection]) && !totals.has(key) && !conflicts.has(key)) continue
     seen.add(key)
     out.push(await coldStatus(database, collection))
   }
