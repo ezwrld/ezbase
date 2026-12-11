@@ -33,6 +33,7 @@ import {
   deleteColdWhere,
   forgetDatabase,
   getColdFile,
+  mayBeCold,
   readDoc,
   takeCold,
   writeColdCollection,
@@ -803,18 +804,15 @@ function collectionRoutes(getDatabase: (c: Context) => string) {
       DO UPDATE SET data = EXCLUDED.data, updated_at = EXCLUDED.updated_at
       RETURNING *, (xmax = 0) AS is_new
     `
-    // A new row on a collection with cold rows may replace a cold one: checked before commit, so
-    // no reader sees both, and after the insert, so a row archived while it waited is found.
-    const rows = !coldEnabled(database, collection)
-      ? await upsert(sql)
-      : await sql.begin(async (trx) => {
-          const tx = trx as unknown as typeof sql
-          const inserted = await upsert(tx)
-          if (!inserted[0].is_new) return inserted
-          const [cold] = await takeCold(trx, database, collection, [id], 'remove')
-          if (!cold) return inserted
-          return tx`UPDATE ${table} SET created_at = ${cold.created_at} WHERE id = ${id} RETURNING *, false AS is_new`
-        })
+    // A new row on a collection with cold rows may replace a cold one. The hot row commits first, so
+    // a restore to hot that holds the block finds it and keeps it instead of waiting on it, and the
+    // cold copy goes after; reads in between already return the hot copy. Updates of hot rows, most
+    // writes, cost nothing extra.
+    let rows = await upsert(sql)
+    if (rows[0].is_new && coldEnabled(database, collection) && mayBeCold(database, collection, id)) {
+      const [cold] = await sql.begin((trx) => takeCold(trx, database, collection, [id], 'remove'))
+      if (cold) rows = await sql`UPDATE ${table} SET created_at = ${cold.created_at} WHERE id = ${id} RETURNING *, false AS is_new`
+    }
 
     const doc = formatDoc(rows[0])
     const type = rows[0].is_new ? 'added' : 'modified'
@@ -874,7 +872,7 @@ function collectionRoutes(getDatabase: (c: Context) => string) {
         `
     let rows: Record<string, unknown>[] = await update(sql)
     // A cold row comes back hot, then takes the update, in one transaction.
-    if (rows.length === 0 && coldEnabled(database, collection)) {
+    if (rows.length === 0 && coldEnabled(database, collection) && mayBeCold(database, collection, id)) {
       rows = await sql.begin(async (trx) => {
         const thawed = await takeCold(trx, database, collection, [id], 'thaw')
         return thawed.length ? [...(await update(trx as unknown as typeof sql))] : []
@@ -936,8 +934,10 @@ function collectionRoutes(getDatabase: (c: Context) => string) {
           return [query.slice(query.indexOf(' WHERE ') + 7)]
         })
         const { query, params } = prepareDelete(database, collection, wheres, subqueries, cold.sources)
-        const hot = await tx.unsafe(query, params as any[])
-        return hot.count + cold.removed
+        const hot = (await tx.unsafe<{ id: string }[]>(`${query} RETURNING id`, params as any[])).map((row) => row.id)
+        // A row deleted hot that also had a cold copy loses that copy too.
+        const copies = await takeCold(tx, database, collection, hot, 'remove')
+        return new Set([...hot, ...cold.removed, ...copies.map((row) => row.id)]).size
       })
     } else {
       deleted = (await sql.unsafe(prepared.query, prepared.params as any[])).count
@@ -973,9 +973,11 @@ function collectionRoutes(getDatabase: (c: Context) => string) {
       DELETE FROM ${table} WHERE id = ${id}
       RETURNING id
     `
-    if (rows.length === 0 && coldEnabled(database, collection)) {
-      const removed = await sql.begin((trx) => takeCold(trx, database, collection, [id], 'remove'))
-      if (removed.length) rows.push({ id })
+    // On a collection with cold rows a cold copy goes too: the row's own if it was cold, or one left
+    // behind next to the hot row.
+    if (coldEnabled(database, collection) && mayBeCold(database, collection, id)) {
+      const cold = await sql.begin((trx) => takeCold(trx, database, collection, [id], 'remove'))
+      if (cold.length && !rows.length) rows.push({ id })
     }
 
     if (rows.length === 0) {

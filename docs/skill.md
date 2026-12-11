@@ -350,7 +350,15 @@ realtime. Cold reads are slower; hot reads and writes are not.
   (`GET /api/cold` shows `waiting for index` until it exists).
 - Rows move a few thousand at a time, each block in one transaction (insert
   the block, delete the hot rows), so a crash loses or duplicates nothing.
+  A pass runs once a week of rows is due, and packs them sorted by the
+  collection's most-declared `equals` field, so one game's rows share a few
+  blocks. Archiving runs a tenth of the time; the first pass over a big
+  collection takes hours.
 - Updating, replacing, or deleting a cold row brings it back hot first.
+- A row found both hot and cold (left by an interrupted restore on 1.27/1.28)
+  reads as its hot copy, the newer one, in every read and backup; deleting it
+  removes both copies; a restore to hot keeps the hot copy and counts it in
+  `GET /api/cold` → `conflicts: { rows, last }`, which survives restarts.
 - Taking a collection out of the file (or `PUT /api/cold/collections/:col`
   with `{ "afterDays": null }`) brings its rows back hot. `{ "collections": {} }`
   brings every row back hot. Without a `cold.json`, nothing moves.
@@ -361,6 +369,10 @@ realtime. Cold reads are slower; hot reads and writes are not.
   record the min/max of declared `orderedBy` fields, so an ordered read with a
   limit stops at the blocks that can still change its page. A read that must
   see every row (an aggregate over the whole collection) unpacks every block.
+- A read whose pinned `equals` values were never archived, and a new row,
+  delete or miss whose id was never archived, costs what it costs without
+  cold storage: the server keeps a filter of every block's values and ids
+  (built at boot, a few seconds and tens of MB for 30M cold rows).
 - A read unpacks about 4,096 rows per block (~50 ms each). One read may unpack at most a quarter of the free disk; past that it returns 400 asking for a narrower `where`. Aggregates get 100 ms more timeout per cold block.
 - `Server-Timing` on a read of a collection with cold rows adds
   `cold;dur=…;desc="N blocks, M rows"`.
@@ -1061,7 +1073,7 @@ Upload request: `POST` with `multipart/form-data`, field name `file`. Returns `F
 
 | Method | Path | Description |
 |--------|------|-------------|
-| GET | `/cold` | `cold.json`, writable flag, and every declared or cold-holding collection: hot rows/bytes, cold rows/blocks/bytes, state (`archiving`, `restoring`, `rekeying`, `waiting for index`, `paused: disk full`) |
+| GET | `/cold` | `cold.json`, writable flag, and every declared or cold-holding collection: hot rows/bytes, cold rows/blocks/bytes, `conflicts` (rows a restore to hot found already hot, and when), state (`archiving`, `restoring`, `rekeying`, `waiting for index`, `paused: disk full`) |
 | PUT | `/cold` | Replace `cold.json` (409 if read-only); `{ "collections": {} }` brings every row back hot |
 | PUT | `/cold/collections/:col` | `{ "afterDays": n }` or `{ "afterDays": null }` (back hot) |
 
