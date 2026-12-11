@@ -421,9 +421,29 @@ function linesWith(raw: Buffer, needles: Buffer[]): string[] {
   return [...found].sort((a, b) => a[0] - b[0]).map(([start, end]) => raw.toString('utf8', start, end))
 }
 
-/** Rows parsed out of encoded lines, as the SQL that inserts them hot or into a temp table. */
-const LINES_TO_ROWS = `SELECT j->>0 AS id, j->3 AS data, (j->>1)::bigint AS created_at, (j->>2)::bigint AS updated_at
-  FROM (SELECT line::jsonb AS j FROM string_to_table($1, E'\\n') AS line) lines`
+/**
+ * Rows out of encoded lines, as the SQL that inserts them hot or into a temp table, with `lineParams`.
+ * Postgres parses only each document: parsing whole lines and taking the document out of each cost
+ * 86 ms per 4,300 rows instead of 36.
+ */
+const LINES_TO_ROWS = `SELECT * FROM unnest($1::text[], $2::text[]::jsonb[], $3::bigint[], $4::bigint[])`
+
+function lineParams(lines: string[]): [string[], string[], string[], string[]] {
+  const ids: string[] = []
+  const docs: string[] = []
+  const created: string[] = []
+  const updated: string[] = []
+  for (const line of lines) {
+    const idEnd = lineIdEnd(line)
+    const afterCreated = line.indexOf(',', idEnd + 1)
+    const afterUpdated = line.indexOf(',', afterCreated + 1)
+    ids.push(JSON.parse(line.slice(1, idEnd)))
+    created.push(line.slice(idEnd + 1, afterCreated))
+    updated.push(line.slice(afterCreated + 1, afterUpdated))
+    docs.push(line.slice(afterUpdated + 1, line.length - 1))
+  }
+  return [ids, docs, created, updated]
+}
 
 /**
  * What a collection's blocks record, from its indexes.json entries:
@@ -669,10 +689,7 @@ async function archiveBlock(
 
 /** The declared equality field the most index entries use, the first on a tie: blocks hold rows in its order. */
 function clusterField(collection: string): string | null {
-  const uses = new Map<string, number>()
-  for (const index of getDeclaredIndexes().collections[collection]?.indexes ?? []) {
-    for (const field of index.equals ?? []) if (FIELD_RE.test(field)) uses.set(field, (uses.get(field) ?? 0) + 1)
-  }
+  const uses = fieldRanks(collection)
   let best: string | null = null
   for (const [field, n] of uses) if (best === null || n > uses.get(best)!) best = field
   return best
@@ -746,7 +763,7 @@ export async function takeCold(
       const inserted = await tx.unsafe(
         `INSERT INTO ${qualifiedTableName(database, collection)} (id, data, created_at, updated_at)
          ${LINES_TO_ROWS} ON CONFLICT (id) DO NOTHING`,
-        [take.join('\n')]
+        lineParams(take)
       )
       await recordConflicts(tx, database, collection, take.length - inserted.count)
     }
@@ -954,7 +971,7 @@ async function thawBlock(database: string, collection: string): Promise<{ rows: 
     const inserted = await tx.unsafe(
       `INSERT INTO ${qualifiedTableName(database, collection)} (id, data, created_at, updated_at)
        ${LINES_TO_ROWS} ON CONFLICT (id) DO NOTHING`,
-      [lines.join('\n')]
+      lineParams(lines)
     )
     await tx.unsafe(`DELETE FROM ${coldTable(database)} WHERE id = $1`, [block.id])
     await recordConflicts(tx, database, collection, lines.length - inserted.count)
@@ -999,13 +1016,20 @@ export function coldScopes(
   return scopes
 }
 
-/** SQL conditions on a block that hold whenever the block could contain a row matching the scope. */
-function prune(scope: ColdScope, params: unknown[], fresh: boolean): string[] {
+/**
+ * SQL conditions on a block that hold whenever the block could contain a row matching the scope, and
+ * whether one of them goes through the keys index. Only the most selective key condition does: each
+ * further one makes the index read every block holding a common value (4 market types next to 100
+ * games: 33 ms instead of 0.15 ms); the others are checked on the few blocks it finds.
+ */
+function prune(scope: ColdScope, params: unknown[], fresh: boolean): { preds: string[]; indexed: boolean } {
   const preds: string[] = []
+  const rank = fieldRanks(scope.collection)
+  const keyConds: { param: number; rank: number }[] = []
   // Key hashes are computed here and passed as one array, so the lookup's text depends only on the query's shape.
   const keyed = (field: string, values: string[]) => {
     params.push([...values.map((value) => hash64(`${scope.collection}\x1d${field}\x1f${value}`)), hash64(`${scope.collection}\x1d\x1e${field}`)])
-    preds.push(`keys && $${params.length}::bigint[]`)
+    keyConds.push({ param: params.length, rank: rank.get(field) ?? 0 })
   }
   for (const [field, op, value] of scope.wheres) {
     if (field === 'created' || field === 'updated') {
@@ -1057,13 +1081,33 @@ function prune(scope: ColdScope, params: unknown[], fresh: boolean): string[] {
     // Blocks keyed before the set was declared lack its marker and could hold any combination. Checking for
     // it reads each candidate block's whole key list; once every block carries the current spec, the index decides.
     if (fresh) {
-      preds.push(`keys && $${hashes}::bigint[]`)
+      keyConds.push({ param: hashes, rank: Infinity })
       continue
     }
     params.push([compositeMarker(scope.collection, set)])
     preds.push(`(keys && $${hashes}::bigint[] OR NOT keys @> $${params.length}::bigint[])`)
   }
-  return preds
+  const best = keyConds.reduce<{ param: number; rank: number } | null>((top, cond) => (top === null || cond.rank > top.rank ? cond : top), null)
+  for (const cond of keyConds) preds.push(cond === best ? `keys && $${cond.param}::bigint[]` : `(keys || '{}'::bigint[]) && $${cond.param}::bigint[]`)
+  return { preds, indexed: best !== null }
+}
+
+const fieldRankCache = new WeakMap<object, Map<string, Map<string, number>>>()
+
+/** How many declared indexes pin each field of the collection: the most pinned one is the one blocks cluster on. */
+function fieldRanks(collection: string): Map<string, number> {
+  const declared = getDeclaredIndexes()
+  let byCollection = fieldRankCache.get(declared)
+  if (!byCollection) fieldRankCache.set(declared, (byCollection = new Map()))
+  let ranks = byCollection.get(collection)
+  if (!ranks) {
+    ranks = new Map()
+    for (const index of declared.collections[collection]?.indexes ?? []) {
+      for (const field of index.equals ?? []) if (FIELD_RE.test(field)) ranks.set(field, (ranks.get(field) ?? 0) + 1)
+    }
+    byCollection.set(collection, ranks)
+  }
+  return ranks
 }
 
 /** Top-level fields a scope pins to string values: `==` and `in` clauses and rule filters. */
@@ -1147,11 +1191,16 @@ async function candidates(tx: Tx, database: string, scopes: ColdScope[], opts: L
 /** The blocks that could hold rows of the scopes, sent the moment this is called. The block table must exist. */
 function lookupBlocks(tx: Tx, database: string, scopes: ColdScope[], opts: LookupOpts = {}): Promise<BlockList> {
   const params: unknown[] = [scopes[0].collection]
+  let indexed = true
   const alternatives = scopes.map((scope) => {
-    const preds = prune(scope, params, freshSpec.get(keyOf(database, scope.collection)) === keySpec(scope.collection).marker)
-    return preds.length ? `(${preds.join(' AND ')})` : 'true'
+    const pruned = prune(scope, params, freshSpec.get(keyOf(database, scope.collection)) === keySpec(scope.collection).marker)
+    indexed &&= pruned.indexed
+    return pruned.preds.length ? `(${pruned.preds.join(' AND ')})` : 'true'
   })
-  let where = `collection = $1 AND (${alternatives.join(' OR ')})`
+  // With a key condition in every alternative, the keys index finds the blocks. Written as an
+  // expression, the collection test can't send the planner to the collection index instead, which
+  // reads every one of the collection's blocks' keys (114 ms for 100 games over 348 blocks).
+  let where = `${indexed ? `(collection || '')` : 'collection'} = $1 AND (${alternatives.join(' OR ')})`
   if (opts.only) {
     params.push(opts.only)
     where += ` AND id = ANY($${params.length}::bigint[])`
@@ -1248,7 +1297,7 @@ async function loadRows(tx: Tx, database: string, scopes: ColdScope[], blocks: {
   let rows = 0
   await blockLines(tx, database, scopes, blocks, budget, hot, async (lines) => {
     rows += lines.length
-    await tx.unsafe(`INSERT INTO ${table} (id, data, created_at, updated_at) ${LINES_TO_ROWS}`, [lines.join('\n')])
+    await tx.unsafe(`INSERT INTO ${table} (id, data, created_at, updated_at) ${LINES_TO_ROWS}`, lineParams(lines))
   })
   return rows
 }
