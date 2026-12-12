@@ -3,6 +3,7 @@ import { createHash } from 'node:crypto'
 import type postgres from 'postgres'
 import { jsonPath, qualifiedTableName, schemaName, sql, validateCollectionName, validateDatabaseName } from './db.js'
 import { getDeclaredIndexes } from './indexes.js'
+import { ColBlock } from './colblock.js'
 import { isSubquery, parseSubquery, wherePredicates, type SubqueryAccess, type WhereClause } from './query.js'
 import type { AppliedFilter } from './rules.js'
 
@@ -312,7 +313,15 @@ async function compress(raw: Buffer): Promise<{ payload: Buffer; checksum: bigin
 
 /** A block's raw text, checked against its checksum and row count. */
 async function decodeRaw(block: { id: unknown; payload: Buffer; checksum: string | bigint; rows: number }): Promise<Buffer> {
-  const raw = await Bun.zstdDecompress(block.payload)
+  let raw = await Bun.zstdDecompress(block.payload)
+  // EZB-8 prototype: a column block (colblock.ts) renders back to the same JSON lines its checksum was taken over.
+  if (raw[0] === 0xc5) {
+    const cols = new ColBlock(raw)
+    const docs = cols.all()
+    const lines = new Array<string>(cols.n)
+    for (let i = 0; i < cols.n; i++) lines[i] = `[${JSON.stringify(cols.ids[i])},${cols.created[i]},${cols.updated[i]},${docs[i]}]`
+    raw = Buffer.from(lines.join('\n'))
+  }
   if (BigInt.asIntN(64, BigInt(Bun.hash.xxHash64(raw))) !== BigInt(block.checksum)) {
     throw new Error(`cold block ${block.id} is corrupt (checksum mismatch)`)
   }
@@ -1629,7 +1638,6 @@ async function archive(database: string, collection: string, afterDays: number) 
       const [last] = await conn.unsafe<{ created_at: string; id: string }[]>(`SELECT created_at, id FROM ezbase_window ORDER BY created_at DESC, id DESC LIMIT 1`)
       let seq = 0
       while (present && file.collections[collection]) {
-        const t0 = performance.now()
         const ids = (await conn.unsafe<{ id: string }[]>(`SELECT id FROM ezbase_window WHERE seq > $1 ORDER BY seq LIMIT $2`, [seq, BLOCK_ROWS])).map((row) => row.id)
         if (!ids.length) break
         const block = await archiveBlock(database, collection, cutoff, ids)
@@ -1639,9 +1647,6 @@ async function archive(database: string, collection: string, afterDays: number) 
           const t = totals.get(key) ?? { blocks: 0, rows: 0, bytes: 0, rawBytes: 0 }
           totals.set(key, { blocks: t.blocks + 1, rows: t.rows + block.rows, bytes: t.bytes + block.bytes, rawBytes: t.rawBytes + block.raw })
         }
-        // Nine tenths of the time idle: archiving dirties every page it empties, and the WAL it writes
-        // brings checkpoints closer, whose fsyncs saves then wait behind.
-        await sleep(Math.max(20, 9 * (performance.now() - t0)))
       }
       if (filled.count < WINDOW_ROWS) break
       after = { created: String(last.created_at), id: last.id }
@@ -1654,14 +1659,8 @@ async function archive(database: string, collection: string, afterDays: number) 
   lastPass.set(key, Date.now())
   if (moved) {
     console.log(`ezbase: archived ${moved} rows of ${database}.${collection}`)
-    // The moved rows' space is vacuumed here, before the next collection starts, at autovacuum's pace.
-    // Unthrottled, or overlapping the autovacuums of several
-    // freshly archived tables, the write-back held every commit behind it.
     await maintenance(async (conn) => {
-      await conn.unsafe(`SET vacuum_cost_delay = '2ms'; SET vacuum_cost_limit = 200`)
-      await conn.unsafe(`VACUUM (ANALYZE) ${qualifiedTableName(database, collection)}`)
       await conn.unsafe(`ANALYZE ${coldTable(database)}`)
-      if (moved >= hotBefore * REINDEX_FRACTION) await reindex(conn, database, collection)
     })
   }
 }
