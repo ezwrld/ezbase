@@ -399,8 +399,10 @@ function remember(key: string, value: Buffer | string[]) {
 type WantedPiece = { head: BlockHead; piece: number }
 type Piece = { head: BlockHead; at: number; end: number; bytes?: Uint8Array | null }
 
+export type Fetched = { requests: number; bytes: number }
+
 /** Requests and bytes each transaction on the arctic pool has asked the destination for. */
-const fetches = new WeakMap<object, { requests: number; bytes: number }>()
+const fetches = new WeakMap<object, Fetched>()
 
 /** A read on the main pool met an arctic block: it starts over on the arctic pool. */
 class NeedsDestination extends Error {}
@@ -1376,7 +1378,12 @@ async function inSnapshot<T>(read: (tx: Tx) => Promise<T>): Promise<T> {
 }
 
 /** One document by id, hot first. An id that may be in a block is looked for in both places in one snapshot. */
-export async function readDoc(database: string, collection: string, id: string): Promise<Record<string, unknown> | null> {
+export async function readDoc(
+  database: string,
+  collection: string,
+  id: string,
+  report?: (fetched: Fetched) => void
+): Promise<Record<string, unknown> | null> {
   const hot = qualifiedTableName(database, collection)
   const hotRow = async (tx: Tx) => (await tx.unsafe(`SELECT * FROM ${hot} WHERE id = $1`, [id], { prepare: true }))[0]
   const maybeCold = () => coldEnabled(database, collection) && mayBeCold(database, collection, id)
@@ -1391,14 +1398,18 @@ export async function readDoc(database: string, collection: string, id: string):
       blocksWith(tx, database, collection, [id], headColumns(database)),
       arcticBlocksWith(tx, database, collection, [id]),
     ])
-    return row ?? (await rowsOf(tx, database, [...heads, ...arctic.heads], [id]))[0] ?? null
+    if (row) return row
+    const [cold] = await rowsOf(tx, database, [...heads, ...arctic.heads], [id])
+    const fetched = fetches.get(tx)
+    if (fetched) report?.(fetched)
+    return cold ?? null
   })
 }
 
 export type ColdScope = { collection: string; wheres: WhereClause[]; filters?: AppliedFilter[]; main?: boolean }
 export type { ColdOrder }
 /** What a read took from cold storage: blocks looked into, pieces unpacked, the rows in them, and what it fetched from the destination. */
-export type ColdInfo = { blocks: number; pieces: number; rows: number; ms: number; fetched?: { requests: number; bytes: number } }
+export type ColdInfo = { blocks: number; pieces: number; rows: number; ms: number; fetched?: Fetched }
 
 /** The collections a query reads that hold or may hold cold rows: the queried one and any `in` subquery's. */
 export function coldScopes(
@@ -2540,7 +2551,7 @@ async function settle() {
   if (!arcticDatabases.size || !destinationSet()) return
   for (;;) {
     const rows = await sql.unsafe<{ database: string; collection: string; ids: string[] }[]>(
-      `SELECT database, collection, array_agg(id) AS ids FROM (SELECT * FROM ${UNSETTLED} LIMIT ${SETTLE_ROWS}) some GROUP BY 1, 2`)
+      `SELECT database, collection, array_agg(id) AS ids FROM (SELECT * FROM ${UNSETTLED} LIMIT ${SETTLE_ROWS}) AS unsettled GROUP BY 1, 2`)
     if (!rows.length) return
     for (const { database, collection, ids } of rows) {
       await recall(database, collection, ids)

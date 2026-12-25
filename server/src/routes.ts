@@ -46,7 +46,7 @@ import {
   writeColdCollection,
   writeColdFile,
   type ColdFile,
-  type ColdInfo,
+  type ColdInfo, type Fetched,
   type ColdOrder,
 } from './cold.js'
 
@@ -180,10 +180,12 @@ async function explainInto(c: Context, exec: (query: string, params: unknown[]) 
   c.header('X-Ezbase-Plan', summarizePlan(plan[0]))
 }
 
+const arcticTiming = (fetched: Fetched) => `arctic;desc="${fetched.requests} requests, ${fetched.bytes} bytes"`
+
 /** Headers for a read that went through cold storage: total database time, and what cold blocks it read. */
 function reportCold(c: Context, target: QueryTarget, ms: number, cold: ColdInfo) {
   c.header('X-Ezbase-Index', target.index)
-  const arctic = cold.fetched?.requests ? `, arctic;desc="${cold.fetched.requests} requests, ${cold.fetched.bytes} bytes"` : ''
+  const arctic = cold.fetched?.requests ? `, ${arcticTiming(cold.fetched)}` : ''
   c.header('Server-Timing', `db;dur=${ms.toFixed(1)}, cold;dur=${cold.ms.toFixed(1)};desc="${cold.blocks} blocks, ${cold.rows} rows, ${cold.pieces} pieces"${arctic}`)
   recordUnserved(target.database, target.collection, target.unserved, ms)
 }
@@ -765,7 +767,7 @@ function collectionRoutes(getDatabase: (c: Context) => string) {
     if (!(await collectionExists(database, collection))) {
       return c.json({ error: 'Document not found' }, 404)
     }
-    const row = await readDoc(database, collection, id)
+    const row = await readDoc(database, collection, id, (fetched) => c.header('Server-Timing', arcticTiming(fetched)))
     if (!row) {
       return c.json({ error: 'Document not found' }, 404)
     }
