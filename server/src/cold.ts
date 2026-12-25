@@ -74,7 +74,10 @@ type Conflicts = { rows: number; last: number | null }
 const conflicts = new Map<string, Conflicts>()
 const declaredSince = new Map<string, number>()
 const lastPass = new Map<string, number>()
-type Activity = { state: 'archiving' | 'restoring' | 'rekeying' | 'waiting for index' | 'paused: disk full'; since: number }
+type Activity = {
+  state: 'archiving' | 'restoring' | 'rekeying' | 'waiting for vacuum' | 'vacuuming' | 'rebuilding indexes' | 'waiting for index' | 'paused: disk full'
+  since: number
+}
 const activity = new Map<string, Activity>()
 let chain: Promise<void> = Promise.resolve()
 
@@ -229,6 +232,7 @@ async function ensureColdTable(database: string) {
   if (ensuredTables.has(database)) return
   const table = coldTable(database)
   await sql.unsafe(`CREATE TABLE IF NOT EXISTS ${conflictTable(database)} (collection TEXT PRIMARY KEY, rows BIGINT NOT NULL, last_at BIGINT NOT NULL)`)
+  await sql.unsafe(`CREATE TABLE IF NOT EXISTS ${reclaimedTable(database)} (collection TEXT PRIMARY KEY, archived_at BIGINT NOT NULL)`)
   const [{ exists }] = await sql<{ exists: boolean }[]>`SELECT to_regclass(${table}) IS NOT NULL AS exists`
   if (!exists) await createColdTable(database)
   const [{ pieced }] = await sql<{ pieced: boolean }[]>`
@@ -280,6 +284,9 @@ async function createColdTable(database: string) {
 
 /** Rows a restore found both hot and cold, per collection: the hot copy was kept. Survives restarts and recreated containers. */
 const conflictTable = (database: string) => `${schemaName(database)}."_ezbase_cold_conflicts"`
+
+/** Per collection, the newest block whose rows' space the hot table and its indexes have given back. */
+const reclaimedTable = (database: string) => `${schemaName(database)}."_ezbase_cold_reclaimed"`
 
 async function recordConflicts(tx: Tx, database: string, collection: string, rows: number) {
   if (!rows) return
@@ -1864,7 +1871,16 @@ const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
  */
 async function rest(database: string, collection: string, t0: number, times: number) {
   await sleep(Math.max(20, times * (performance.now() - t0)))
-  while (await vacuuming(database, collection)) await sleep(VACUUM_POLL_MS)
+  if (!(await vacuuming(database, collection))) return
+  const key = keyOf(database, collection)
+  const paused = activity.get(key)!
+  activity.set(key, { state: 'waiting for vacuum', since: Date.now() })
+  try {
+    do await sleep(VACUUM_POLL_MS)
+    while (await vacuuming(database, collection))
+  } finally {
+    activity.set(key, paused)
+  }
 }
 
 /** Read from the lock VACUUM holds: Postgres shows autovacuum's progress only to a role that may read every session's statistics. */
@@ -1902,10 +1918,10 @@ async function archive(database: string, collection: string, afterDays: number) 
   const [due] = await sql.unsafe(`SELECT 1 FROM ${hot} WHERE created_at < $1 AND updated_at < $1 LIMIT 1`, [cutoff - BATCH_MS])
   if (!due) {
     lastPass.set(key, Date.now())
+    await reclaim(database, collection)
     return
   }
   activity.set(key, { state: 'archiving', since: Date.now() })
-  const [{ rows: hotBefore }] = await sql<{ rows: number }[]>`SELECT greatest(reltuples, 0)::float8 AS rows FROM pg_class WHERE oid = ${hot}::regclass`
   const field = clusterField(collection)
   const sortKey = field ? `data->>'${field}'` : 'NULL::text'
   let after: { created: string; id: string } | null = null
@@ -1953,16 +1969,40 @@ async function archive(database: string, collection: string, afterDays: number) 
     activity.delete(key)
   }
   lastPass.set(key, Date.now())
-  if (moved) {
-    console.log(`ezbase: archived ${moved} rows of ${database}.${collection}`)
-    // The moved rows' space is vacuumed here, before the next collection starts, at autovacuum's pace.
-    // Unthrottled, or overlapping the autovacuums of several freshly archived tables, the write-back held every commit behind it.
+  if (moved) console.log(`ezbase: archived ${moved} rows of ${database}.${collection}`)
+  await reclaim(database, collection)
+}
+
+/**
+ * Gives back the space of the rows packed since this last finished: a vacuum, and an index rebuild when
+ * they were a large share of the collection. What is owed is read from the blocks, so a restart during
+ * the pass, the vacuum or the rebuild only delays it. It runs before the next collection starts, at
+ * autovacuum's pace: unthrottled, or overlapping the autovacuums of several freshly archived tables,
+ * the write-back held every commit behind it.
+ */
+async function reclaim(database: string, collection: string) {
+  const [{ rows, newest }] = await sql.unsafe<{ rows: number; newest: string | null }[]>(
+    `SELECT sum(rows)::float8 AS rows, max(archived_at) AS newest FROM ${coldTable(database)}
+     WHERE collection = $1 AND archived_at > coalesce((SELECT archived_at FROM ${reclaimedTable(database)} WHERE collection = $1), 0)`, [collection])
+  if (newest === null) return
+  const key = keyOf(database, collection)
+  const hot = qualifiedTableName(database, collection)
+  activity.set(key, { state: 'vacuuming', since: Date.now() })
+  try {
     await maintenance(async (conn) => {
       await conn.unsafe(`SET vacuum_cost_delay = '2ms'; SET vacuum_cost_limit = 200`)
-      await conn.unsafe(`VACUUM (ANALYZE) ${qualifiedTableName(database, collection)}`)
+      await conn.unsafe(`VACUUM (ANALYZE) ${hot}`)
       await conn.unsafe(`ANALYZE ${coldTable(database)}`)
-      if (moved >= hotBefore * REINDEX_FRACTION) await reindex(conn, database, collection)
+      const [left] = await conn<{ rows: number }[]>`SELECT greatest(reltuples, 0)::float8 AS rows FROM pg_class WHERE oid = ${hot}::regclass`
+      if (rows < (left.rows + rows) * REINDEX_FRACTION) return
+      activity.set(key, { state: 'rebuilding indexes', since: Date.now() })
+      await reindex(conn, database, collection)
     })
+    await sql.unsafe(
+      `INSERT INTO ${reclaimedTable(database)} (collection, archived_at) VALUES ($1, $2)
+       ON CONFLICT (collection) DO UPDATE SET archived_at = EXCLUDED.archived_at`, [collection, newest])
+  } finally {
+    activity.delete(key)
   }
 }
 
@@ -1986,6 +2026,7 @@ async function maintenance<T>(fn: (conn: postgres.ReservedSql<{}>) => Promise<T>
  * space to the disk without blocking reads or writes.
  */
 async function reindex(conn: postgres.ReservedSql<{}>, database: string, collection: string) {
+  await dropHalfBuilt(conn, database, collection)
   const indexes = await conn<{ name: string; bytes: string }[]>`
     SELECT c.relname AS name, pg_relation_size(c.oid) AS bytes
     FROM pg_index i
@@ -2005,11 +2046,20 @@ async function reindex(conn: postgres.ReservedSql<{}>, database: string, collect
       after += Number(row.bytes)
     } catch (error) {
       console.error(`ezbase: rebuilding ${database}.${name} failed:`, error)
-      // A failed concurrent rebuild leaves an invalid copy that would only take space.
-      await conn.unsafe(`DROP INDEX CONCURRENTLY IF EXISTS ${schemaName(database)}."${name}_ccnew"`).catch(() => {})
+      await dropHalfBuilt(conn, database, collection)
     }
   }
   if (before) console.log(`ezbase: rebuilt ${database}.${collection} indexes: ${before} → ${after} bytes`)
+}
+
+/** Drops the invalid copies a failed or interrupted concurrent rebuild leaves behind: they take space and every write updates them. */
+async function dropHalfBuilt(conn: postgres.ReservedSql<{}>, database: string, collection: string) {
+  const copies = await conn<{ name: string }[]>`
+    SELECT c.relname AS name
+    FROM pg_index i
+    JOIN pg_class c ON c.oid = i.indexrelid
+    WHERE i.indrelid = ${qualifiedTableName(database, collection)}::regclass AND NOT i.indisvalid AND c.relname ~ '_cc(new|old)[0-9]*$'`
+  for (const { name } of copies) await conn.unsafe(`DROP INDEX CONCURRENTLY IF EXISTS ${schemaName(database)}."${name}"`)
 }
 
 /**
