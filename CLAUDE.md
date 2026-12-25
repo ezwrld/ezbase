@@ -96,6 +96,7 @@ Verify: `curl http://localhost:7003/api/health`
 | `server/src/middleware.ts` | Auth extraction (BetterAuth sessions + claims), permission checks via rules |
 | `server/src/rules.ts` | Rules engine: load/watch/validate rules.json, resolve filters, API routes, legacy compat |
 | `server/src/db.ts` | Postgres connection, `ensureCollection()`, schema init |
+| `server/patches/` | Two fixes to postgres.js 3.4.8, applied by `bun install`: a query waits for the first free connection, never behind another request's query; and a `sql.reserve()` waiting in line keeps its place when a connection closes, instead of being lost. Changing the `postgres` version drops both |
 | `server/src/pubsub.ts` | Postgres LISTEN/NOTIFY for real-time |
 | `sdk/src/index.ts` | Client SDK |
 | `console/` | React + Vite admin dashboard |

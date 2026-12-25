@@ -1,0 +1,87 @@
+diff --git a/src/index.js b/src/index.js
+index c7fba3dace20173f4cb13f3f138bb6d213b43683..2e131a5828567bf810183d2cb4cbbb00b13ef2d6 100644
+--- a/src/index.js
++++ b/src/index.js
+@@ -205,19 +205,22 @@ function Postgres(a, b) {
+     const c = open.length
+       ? open.shift()
+       : await new Promise((resolve, reject) => {
+-        const query = { reserve: resolve, reject }
++        const query = { reserve: resolve, reject: x => (queries.remove(query), reject(x)) }
+         queries.push(query)
+         closed.length && connect(closed.shift(), query)
+       })
+ 
+     move(c, reserved)
+-    c.reserved = () => queue.length
++    const held = c.reserved = () => queue.length
+       ? c.execute(queue.shift())
+       : move(c, reserved)
+-    c.reserved.release = true
++    held.release = true
+ 
+     const sql = Sql(handler)
+     sql.release = () => {
++      if (c.reserved !== held)
++        return
++
+       c.reserved = null
+       onopen(c)
+     }
+@@ -336,9 +339,7 @@ function Postgres(a, b) {
+     if (closed.length)
+       return connect(closed.shift(), query)
+ 
+-    busy.length
+-      ? go(busy.shift(), query)
+-      : queries.push(query)
++    queries.push(query)
+   }
+ 
+   function go(c, query) {
+@@ -402,20 +403,10 @@ function Postgres(a, b) {
+     if (queries.length === 0)
+       return move(c, open)
+ 
+-    let max = Math.ceil(queries.length / (connecting.length + 1))
+-      , ready = true
+-
+-    while (ready && queries.length && max-- > 0) {
+-      const query = queries.shift()
+-      if (query.reserve)
+-        return query.reserve(c)
+-
+-      ready = c.execute(query)
+-    }
+-
+-    ready
+-      ? move(c, busy)
+-      : move(c, full)
++    const query = queries.shift()
++    query.reserve
++      ? query.reserve(c)
++      : go(c, query)
+   }
+ 
+   function onclose(c, e) {
+@@ -423,7 +414,7 @@ function Postgres(a, b) {
+     c.reserved = null
+     c.onclose && (c.onclose(e), c.onclose = null)
+     options.onclose && options.onclose(c.id)
+-    queries.length && connect(c, queries.shift())
++    queries.length && connect(c, queries.peek().reserve ? queries.peek() : queries.shift())
+   }
+ }
+ 
+diff --git a/src/queue.js b/src/queue.js
+index c4ef97164f057db99dce1b9af3401dbb1af37e31..8fba891b879e8f5c7fdb03ea0590753663c824c3 100644
+--- a/src/queue.js
++++ b/src/queue.js
+@@ -15,6 +15,7 @@ function Queue(initial = []) {
+         : (xs.splice(index, 1), x)
+     },
+     push: (x) => (xs.push(x), x),
++    peek: () => xs[index],
+     shift: () => {
+       const out = xs[index++]
+ 

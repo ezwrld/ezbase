@@ -13,9 +13,9 @@ Pin a release tag (`ghcr.io/ezwrld/ezbase:1.17`) to control when you take upgrad
 
 ---
 
-## v1.31 — unreleased
+## v1.33 — unreleased
 
-Rows that cold storage has packed can move on to an S3-compatible bucket, rented or your own, encrypted before they leave. The same queries return the same rows. About 10 bytes per row stay on ezbase's disk, where 1.30 keeps 105. It is off until an admin sets a destination and a collection in `cold.json` asks for it.
+Rows that cold storage has packed can move on to an S3-compatible bucket, rented or your own, encrypted before they leave. The same queries return the same rows. About 10 bytes per row stay on ezbase's disk, where 1.32 keeps 105. It is off until an admin sets a destination and a collection in `cold.json` asks for it.
 
 ### Added
 - **Arctic storage.** `arcticAfterDays` beside `afterDays` in `cold.json` sends a collection's cold blocks to the instance's destination, set once with `PUT /api/cold/destination`. ezbase writes each block, reads it back and compares it before it drops the local copy, so a crash at any point loses no row. A read fetches only the pieces of about 64 rows it needs, by byte range. See `docs/ARCTIC.md`.
@@ -39,19 +39,19 @@ Rows that cold storage has packed can move on to an S3-compatible bucket, rented
 An old row takes 10.5 bytes on ezbase's disk and 51 at the destination, against 105 cold. While all 1,920 blocks moved out under a production write load, lists of the newest 10,000 rows took 59.4 / 69.8 ms, against 60.6 / 71.3 and 59.5 / 67.7 with nothing moving, and saves took 0.7 / 3.3 ms, against 1.0 / 3.5 and 0.7 / 3.1.
 
 ### Upgrade considerations
-- Nothing turns arctic storage on. Without a destination and `arcticAfterDays`, cold storage works as in 1.30, and so does an instance without `cold.json`.
+- Nothing turns arctic storage on. Without a destination and `arcticAfterDays`, cold storage works as in 1.32, and so does an instance without `cold.json`.
 - **Save the key.** It is in the first answer to `PUT /api/cold/destination` and in no later one. If the `/data` volume is lost, the rows that are away can only be read with that key or from an ezbase backup.
 - **A copy of the `/data` volume does not contain the rows that are away.** An ezbase backup does; it fetches every one of them, so it needs the destination and takes as long as the network needs.
 - **ezbase never deletes its objects.** Rows that came back or were deleted stay in the bucket, encrypted, until you delete the instance's folder. If a deleted row must be gone everywhere, bring the collection back, delete the folder and set the destination again for a new key.
 - **Restoring a backup needs disk space for every old row.** Rows that were away or cold come back hot, at full size: 1,925 bytes each in the measured collection, where 10.5 stay here while they are away. They shrink again only after the new instance has packed and moved them. `gunzip -c backup.tar.gz | wc -c` is a good estimate: 10.5 GB of documents restored to an 8.9 GB table and 2.3 GB of indexes.
-- **1.30 and older cannot read rows that are away.** To go back, bring them back first and wait until `arctic.rows` is 0.
+- **1.32 and older cannot read rows that are away.** To go back, bring them back first and wait until `arctic.rows` is 0.
 - Reads of rows that are away cost a network round trip or more. A get by id makes 2 requests. A read across many blocks makes hundreds, so keep `arcticAfterDays` past the age the app lists or aggregates.
-- Moving frees space inside Postgres's files for new rows. The hot table's file keeps its size, as in 1.30.
+- Moving frees space inside Postgres's files for new rows. The hot table's file keeps its size, as in 1.32.
 - A change to the collection's declared `equals` or `orderedBy` fields makes ezbase read every block that is away once more.
 
 ### Agent prompt
 ```
-Update this project to ezbase 1.31 (image ghcr.io/ezwrld/ezbase:1.31). GET {ezbase}/api/health must report "1.31". The SDK is unchanged; nothing to change in the app or rules.json.
+Update this project to ezbase 1.33 (image ghcr.io/ezwrld/ezbase:1.33). GET {ezbase}/api/health must report "1.33". The SDK is unchanged; nothing to change in the app or rules.json.
 Don't go back to an older image while rows are away: bring them back first (UNDO below).
 
 Rows only leave the disk if you do the steps below. Do them only if the person running this project asked for arctic storage and gave you a bucket: on dev first, and on production only with their separate go.
@@ -82,8 +82,96 @@ WATCH
 UNDO
 - Back to cold storage on this disk: the same call with -d '{"afterDays": 30, "arcticAfterDays": null}'. All the way hot: -d '{"afterDays": null}'.
   Wait for arctic.rows 0. Reads stay correct throughout.
-- Before running an older image: arctic.rows 0 for 1.29 or 1.30, cold.rows 0 as well for anything older.
+- Before running an older image: arctic.rows 0 for 1.29 to 1.32, cold.rows 0 as well for anything older.
 - Then DELETE $EZBASE/api/cold/destination, and empty the instance's folder in the bucket (destination.folder in GET /api/cold) once no instance made from a copy of this volume needs it.
+```
+
+---
+
+## v1.32 — 2026-12-25
+
+A read of a packed row, a packing pass or its vacuum no longer waits forever for a database connection. This only affects projects that use cold storage (`cold.json`).
+
+### Fixed
+- **A request for packed rows could hang for a minute and then fail with a 502, and packing could stop until a restart.** Reading packed rows, running a packing pass and vacuuming after it each take one of ezbase's 50 connections to Postgres for themselves, and wait in line when all 50 are busy. Each connection is replaced after 30 to 60 minutes. When one was replaced while such a request was first in line, the Postgres driver (postgres.js) took the request off the line and forgot it. A read got no answer until the 60-second limit. A packing pass has no such limit: it waited until the container was restarted, and no collection was packed in the meantime. Nothing was logged and no data was lost. It takes all 50 connections busy at the moment one is replaced, so it was rare. Now the request keeps its place and gets the new connection.
+- When Postgres refused or dropped connections while such requests were waiting, some were also forgotten, and a connection that had died could be handed to the next one in line. Requests now either get a working connection or fail with an error.
+- Both fixes are in the driver patch in `server/patches/`, next to the one from 1.31.
+
+### Measured
+1.31 and 1.32 in containers of 1 GiB on one Mac, over HTTP. The pool was cut from 50 connections to 4, each replaced after a second instead of 30 to 60 minutes, so that what is rare happens all the time.
+
+| Three runs of each | 1.31 | 1.32 |
+|---|---|---|
+| 40 clients reading packed rows for 35 s, 10 reading other rows, a packing pass in the middle: clients left without an answer | 39, 40 and 40 | 0, 0 and 0 |
+| Packing passes one after another for a minute, under slower queries | stuck for good in 1 run of 3 | 22 passes, none stuck |
+
+### Upgrade considerations
+- None. Data, API, SDK and config files are unchanged, and going back to 1.31 needs nothing either.
+- Without `cold.json`, and with no rows still packed, nothing changes.
+
+### Agent prompt
+```
+Update this project to ezbase 1.32 (image ghcr.io/ezwrld/ezbase:1.32). GET {ezbase}/api/health must report "1.32". The SDK is unchanged; nothing to change in the app, indexes.json, cold.json or rules.json.
+
+This release only matters if the project uses cold storage (a cold.json on the instance). What you could have noticed before: now and then a request that reads packed rows failed with a 502 after 60 seconds, or packing stopped and did not start again until the container was restarted.
+
+To see whether packing is stuck, run this twice, a few minutes apart, before the update:
+curl -s {ezbase}/api/cold -H "Authorization: Bearer <admin key>"
+Every collection in cold.json is checked about once an hour, and "lastPass" is the time (in milliseconds) its last check finished, or null if none has since the container started. Packing is stuck if the container has been up for hours, no collection's "lastPass" is from the last two hours, and the "hot" and "cold" row counts are the same in both answers.
+
+The update restarts the container, and packing starts again by itself about a minute later. Run the same command an hour or two after the update: every collection should have a "lastPass" from after the update, unless its "state" says it is waiting for an index or a long pass is still moving rows.
+```
+
+---
+
+## v1.31 — 2026-12-25
+
+A slow query no longer holds up unrelated requests. While all 50 database connections are busy, a new query waits for the first one that comes free. Before, it could be tied to one particular slow query and wait for that to finish.
+
+### Fixed
+- **Reads of one record took as long as the slowest query running.** ezbase keeps 50 connections to Postgres. When all 50 were in use for a moment, its Postgres driver (postgres.js) sent the next query down the connection that had been busy longest, behind whatever ran there. A 7-second `/stats` call could make a read of one record in another collection take 7 seconds, while the other 49 connections came free within milliseconds. A connection that came free also took several waiting queries at once, so one slow query among them held up the rest. Now each waiting query goes to the next free connection, one at a time, in the order they arrived.
+- The fix is a small patch to the driver in `server/patches/`, with `postgres` pinned to 3.4.8. Transactions still send their statements without waiting for each reply.
+
+### Measured
+1.30 and 1.31 in containers of 1 GiB and 4 CPUs on one Mac, over HTTP. Slow `/stats` calls ran alongside reads of single records in another collection.
+
+| Running alongside the reads | 1.30: reads over 1 s, slowest | 1.31: reads over 1 s, slowest |
+|---|---|---|
+| 1 slow query, 200 reads at once | 14 of 1,600, 6,050 ms | 0 of 1,600, 28 ms |
+| 10 slow queries, 200 reads at once | 176 of 1,600, 6,063 ms | 0 of 1,600, 20 ms |
+| 40 slow queries, 40 reads at once | 116 of 320, 6,085 ms | 0 of 320, 9 ms |
+| All 50 connections slow, 5 of them freed after about 2 s, 40 reads at once | 242 of 320, 6,080 ms | 120 of 320, 2,068 ms |
+
+With no slow query, each client sending its next request as soon as the last one returned:
+
+| | 1.30 | 1.31 |
+|---|---|---|
+| Reads, 10 at once | 12,199/s, p99 2.0 ms | 14,428/s, p99 1.9 ms |
+| Reads, 50 at once | 12,910/s, p99 6.2 ms | 14,738/s, p99 6.8 ms |
+| Reads, 200 at once | 14,306/s, p50 12.8, p99 37 ms | 14,665/s, p50 11.9, **p99 80 ms** |
+| Writes, 10 at once | 6,965/s, p99 2.7 ms | 8,707/s, p99 2.4 ms |
+| Writes, 50 at once | 7,875/s, p99 10.1 ms | 10,584/s, p99 7.9 ms |
+| Writes, 200 at once | 8,219/s, p99 40.8 ms | 10,788/s, p99 29.5 ms |
+
+- **Reads at full speed with 200 clients have a longer tail.** About 1 read in 50 took 50 to 200 ms. The wait is in the image's nginx, which opens a new connection to the API for every request and is now the slowest part at around 14,600 reads/s. Below that limit there is no such tail: in bursts of 200 at 6,000 reads/s, p99 was 12 ms on 1.31 and 32 to 35 ms on 1.30.
+
+### Upgrade considerations
+- None. Data, API, SDK and config files are unchanged, and going back to 1.30 needs nothing either.
+- A slow query is still slow, and a request still waits when all 50 connections are held by slow queries. It now waits for the first to finish.
+
+### Agent prompt
+```
+Update this project to ezbase 1.31 (image ghcr.io/ezwrld/ezbase:1.31). GET {ezbase}/api/health must report "1.31". The SDK is unchanged; nothing to change in the app, indexes.json, cold.json or rules.json.
+
+What you would have noticed before: now and then a read of one document took seconds, about as long as a slow request (such as /stats on a big collection) running at the same moment, and the same read was fast when repeated.
+
+To check it, list the single-document reads that took a second or more. Run this before the update, because a new container starts with an empty log, and again after a day of normal traffic on 1.31:
+docker exec <ezbase container> sh -c "grep -ahE -- '--> GET /api/(db/[^/]+/)?collections/[^/ ?]+/[^/ ?]+ ' /var/log/supervisor/server.log* | grep -avE '/(stats|shapes|indexes|permissions|sse) ' | grep -avE '[0-9]ms *$' | sort | uniq -c | sort -rn | head -20"
+The last column is the time in whole seconds. The log keeps the newest 500 MB or so.
+
+After the update that list should be empty or nearly so. If slow reads remain, look at what Postgres is doing while one happens:
+docker exec <ezbase container> psql postgresql://ezbase:ezbase@localhost:5432/ezbase -c "select state, now() - query_start as running, left(query, 100) from pg_stat_activity where state <> 'idle' order by 2 desc"
+About 50 rows means every connection is held by a slow query: make those queries cheaper. Far fewer means the delay is somewhere else; report it with this output.
 ```
 
 ---

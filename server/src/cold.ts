@@ -2289,9 +2289,8 @@ async function archive(database: string, collection: string, afterDays: number) 
 }
 
 /**
- * Runs long maintenance statements on a connection of their own. Once every pooled connection is
- * busy, postgres.js queues new queries onto busy ones, so on the pool a save could wait out a whole
- * REINDEX: under Aura's post-restart burst single saves waited 18–97 s behind them.
+ * Runs long maintenance statements on a connection of their own, so the settings they change apply
+ * to all of them and are reset before the pool gets the connection back.
  */
 async function maintenance<T>(fn: (conn: postgres.ReservedSql<{}>) => Promise<T>): Promise<T> {
   const conn = await sql.reserve()
