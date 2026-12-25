@@ -1,10 +1,15 @@
 import { S3Client } from 'bun'
+import { createCipheriv, createDecipheriv, createHash, randomBytes } from 'node:crypto'
+import type { Directory } from './coldblocks.js'
 import { sql } from './db.js'
 
 /**
  * Where arctic blocks live: one bucket on any server that speaks S3, set by an admin and kept in this
- * instance's own database. Keys go in through PUT /api/cold/destination and never come out again:
- * errors here are written by hand, because a signed URL carries the access key.
+ * instance's own database. Its credentials go in through PUT /api/cold/destination and never come out
+ * again: errors here are written by hand, because a signed URL carries the access key.
+ *
+ * Nothing here deletes or overwrites a block's object. Two instances started from copies of one volume
+ * point at the same objects, and neither can know what the other still needs.
  */
 export type Destination = {
   endpoint: string
@@ -13,6 +18,8 @@ export type Destination = {
   accessKeyId: string
   secretAccessKey: string
 }
+/** `key` encrypts every object: 32 random bytes in base64, made with the first destination. */
+type Saved = Destination & { key: string }
 
 /** A read or a move needed the destination and could not get what it asked for. */
 export class DestinationUnreachable extends Error {
@@ -25,17 +32,21 @@ const TIMEOUT = 10_000
 /** After a failure every request fails at once for this long, so a dead server costs one wait and not one per read. */
 const REST_AFTER_FAILURE = 5_000
 
-let destination: Destination | null = null
+let destination: Saved | null = null
 let client: S3Client | null = null
 let failure: { until: number; message: string } | null = null
 
-function use(next: Destination | null) {
+function use(next: Saved | null) {
   destination = next
   client = next && connect(next)
   failure = null
 }
 
-const connect = (to: Destination) => new S3Client({ ...to })
+const connect = ({ endpoint, bucket, region, accessKeyId, secretAccessKey }: Destination) =>
+  new S3Client({ endpoint, bucket, region, accessKeyId, secretAccessKey })
+
+/** The folder this instance's objects are in, named after its key so that a key finds its objects. */
+const folder = ({ key }: Saved) => createHash('sha256').update(Buffer.from(key, 'base64')).digest('hex').slice(0, 16)
 
 export function destinationSet(): boolean {
   return destination !== null
@@ -45,14 +56,20 @@ export function destinationSet(): boolean {
 export function destinationInfo() {
   if (!destination) return null
   const { endpoint, bucket, region } = destination
-  return { endpoint, bucket, region, reachable: !failure || failure.until < Date.now() }
+  return { endpoint, bucket, region, folder: folder(destination), reachable: !failure || failure.until < Date.now() }
 }
 
 export async function loadDestination() {
   const [table] = await sql`SELECT to_regclass('public._ezbase_destination') AS name`
   if (!table.name) return
   const [row] = await sql`SELECT data FROM public._ezbase_destination`
-  use((row?.data as Destination) ?? null)
+  use((row?.data as Saved) ?? null)
+}
+
+/** Whether a host is this machine, a private address or a Docker service. Anyone who sees a signed URL can use it for ten minutes. */
+function nearby(host: string): boolean {
+  if (host.startsWith('[')) return host === '[::1]' || /^\[(f[cd]|fe[89ab])/.test(host)
+  return !host.includes('.') || /^(127|10|192\.168|172\.(1[6-9]|2\d|3[01]))\./.test(host) && /^[\d.]+$/.test(host)
 }
 
 export function parseDestination(body: unknown): Destination {
@@ -63,7 +80,10 @@ export function parseDestination(body: unknown): Destination {
     return value
   }
   const endpoint = text('endpoint').replace(/\/+$/, '')
-  if (!/^https?:\/\/[^/@\s]+$/.test(endpoint)) throw new Error('endpoint must look like https://s3.example.com')
+  if (!/^https?:\/\/[^/@?#\s]+$/.test(endpoint) || !URL.canParse(endpoint)) throw new Error('endpoint must look like https://s3.example.com')
+  if (endpoint.startsWith('http:') && !nearby(new URL(endpoint).hostname)) {
+    throw new Error('endpoint must be https; http is only for localhost, private addresses and Docker hosts')
+  }
   return {
     endpoint,
     bucket: text('bucket'),
@@ -78,8 +98,11 @@ export function samePlace(next: Destination): boolean {
   return destination !== null && destination.endpoint === next.endpoint && destination.bucket === next.bucket
 }
 
-/** Proves the destination writes, reads part of an object and deletes, then saves it. */
-export async function saveDestination(next: Destination) {
+/**
+ * Proves the destination writes and reads part of an object, then saves it. Returns the encryption key
+ * when this call made it, and null for a destination that replaces one: that keeps its key.
+ */
+export async function saveDestination(next: Destination): Promise<string | null> {
   const trial = connect(next)
   const key = `ezbase-check/${crypto.randomUUID()}`
   const body = crypto.getRandomValues(new Uint8Array(1000))
@@ -90,8 +113,12 @@ export async function saveDestination(next: Destination) {
   }
   await send(next, trial, 'DELETE', key)
   await sql`CREATE TABLE IF NOT EXISTS public._ezbase_destination (one BOOLEAN PRIMARY KEY DEFAULT true CHECK (one), data JSONB NOT NULL)`
-  await sql`INSERT INTO public._ezbase_destination (data) VALUES (${sql.json(next)}) ON CONFLICT (one) DO UPDATE SET data = EXCLUDED.data`
-  use(next)
+  const made = randomBytes(32).toString('base64')
+  const [{ data }] = await sql`
+    INSERT INTO public._ezbase_destination AS saved (data) VALUES (${sql.json({ ...next, key: made })})
+    ON CONFLICT (one) DO UPDATE SET data = EXCLUDED.data || jsonb_build_object('key', saved.data->'key') RETURNING data`
+  use(data as Saved)
+  return data.key === made ? made : null
 }
 
 export async function removeDestination() {
@@ -110,6 +137,7 @@ async function send(to: Destination, through: S3Client, method: 'GET' | 'PUT' | 
       method,
       body,
       headers: ranged ? { Range: `bytes=${from}-${end - 1}` } : {},
+      redirect: 'manual',
       signal: AbortSignal.timeout(TIMEOUT),
     })
     bytes = new Uint8Array(await response.arrayBuffer())
@@ -128,7 +156,7 @@ async function send(to: Destination, through: S3Client, method: 'GET' | 'PUT' | 
   return part
 }
 
-async function request(method: 'GET' | 'PUT' | 'DELETE', key: string, sent?: Sent): Promise<Uint8Array> {
+async function request(method: 'GET' | 'PUT', key: string, sent?: Sent): Promise<Uint8Array> {
   if (!destination || !client) throw new DestinationUnreachable('No destination is set for arctic storage')
   if (failure && failure.until > Date.now()) throw new DestinationUnreachable(failure.message)
   const used = destination
@@ -142,10 +170,71 @@ async function request(method: 'GET' | 'PUT' | 'DELETE', key: string, sent?: Sen
   }
 }
 
-export const putObject = (key: string, body: Uint8Array<ArrayBuffer>) => request('PUT', key, { body })
-export const getObject = (key: string) => request('GET', key)
-export const getRange = (key: string, from: number, to: number) => request('GET', key, { from, to })
-export const deleteObject = (key: string) => request('DELETE', key)
+// ── Objects ──────────────────────────────────────────────────────
+
+const NONCE = 12
+const SEAL = NONCE + 16
+
+/**
+ * A block's object is its dictionary, its pieces and an index of them, each a frame of its own:
+ * nonce, AES-256-GCM ciphertext, tag. A frame opens only as the same frame of the same object, so a
+ * changed, moved or swapped one is an error. The last four bytes are the length of the index frame:
+ * with the key alone, an object can be read from its end.
+ */
+function seal(object: string, frame: number | 'index', plain: Uint8Array): Buffer {
+  const nonce = randomBytes(NONCE)
+  const cipher = createCipheriv('aes-256-gcm', Buffer.from(destination!.key, 'base64'), nonce).setAAD(Buffer.from(`${object}#${frame}`))
+  return Buffer.concat([nonce, cipher.update(plain), cipher.final(), cipher.getAuthTag()])
+}
+
+export function openFrame(object: string, frame: number, sealed: Uint8Array): Buffer {
+  if (!destination) throw new DestinationUnreachable('No destination is set for arctic storage')
+  try {
+    const decipher = createDecipheriv('aes-256-gcm', Buffer.from(destination.key, 'base64'), sealed.subarray(0, NONCE), { authTagLength: SEAL - NONCE })
+    decipher.setAAD(Buffer.from(`${object}#${frame}`)).setAuthTag(sealed.subarray(sealed.length - (SEAL - NONCE)))
+    return Buffer.concat([decipher.update(sealed.subarray(NONCE, sealed.length - (SEAL - NONCE))), decipher.final()])
+  } catch {
+    throw new DestinationUnreachable(`The destination returned other bytes than were written for ${object}`, false)
+  }
+}
+
+/** Where a frame is in its object: frame 0 is the dictionary, frame n the block's nth piece. */
+export function frameRange(dir: Directory, frame: number): { at: number; end: number } {
+  const edges = [0, dir.dict, ...dir.ends]
+  return { at: edges[frame] + frame * SEAL, end: edges[frame + 1] + (frame + 1) * SEAL }
+}
+
+function openObject(object: string, dir: Directory, sealed: Uint8Array): Buffer {
+  const frames = dir.ends.length + 1
+  return Buffer.concat(Array.from({ length: frames }, (_, frame) => {
+    const { at, end } = frameRange(dir, frame)
+    return openFrame(object, frame, sealed.subarray(at, end))
+  }))
+}
+
+/** Writes a block's payload to a new object and returns its name once the destination has given the same bytes back. */
+export async function writeObject(payload: Buffer, dir: Directory, of: { database: string; collection: string }): Promise<string> {
+  if (!destination) throw new DestinationUnreachable('No destination is set for arctic storage')
+  const object = `${folder(destination)}/${crypto.randomUUID()}`
+  const edges = [0, dir.dict, ...dir.ends]
+  const index = seal(object, 'index', Buffer.from(JSON.stringify({ ...of, dict: dir.dict, ends: dir.ends, rows: dir.rows })))
+  const length = Buffer.alloc(4)
+  length.writeUInt32BE(index.length)
+  const sealed = Buffer.concat([...edges.slice(1).map((end, frame) => seal(object, frame, payload.subarray(edges[frame], end))), index, length])
+  await request('PUT', object, { body: sealed })
+  const back = await request('GET', object)
+  if (!sealed.equals(back) || !payload.equals(openObject(object, dir, back))) {
+    throw new DestinationUnreachable(`The destination returned other bytes than were written for ${object}`)
+  }
+  return object
+}
+
+/** A block's whole payload. */
+export async function readObject(object: string, dir: Directory): Promise<Buffer> {
+  return openObject(object, dir, await request('GET', object))
+}
+
+export const readRange = (object: string, from: number, to: number) => request('GET', object, { from, to })
 
 /** Bytes of a row id's hash kept per arctic row, in this process and in the block's `prints`. */
 export const PRINT = 6

@@ -392,6 +392,62 @@ curl -X PUT -H "Authorization: Bearer $EZBASE_ADMIN_KEY" -H 'Content-Type: appli
   $EZBASE_URL/api/cold/collections/market_quotes -d '{"afterDays": 30}'
 ```
 
+### Arctic storage
+
+Cold blocks can move on from ezbase's disk to an S3-compatible bucket: a rented
+one (R2, B2, S3) or one you run (SeaweedFS, Garage, MinIO). The same queries
+return the same rows; the ones that need rows that are away take a network
+round trip or more. About 10 bytes per row stay in Postgres.
+
+Set the destination once per instance, then add `arcticAfterDays`:
+
+```bash
+curl -X PUT -H "Authorization: Bearer $EZBASE_ADMIN_KEY" -H 'Content-Type: application/json' \
+  $EZBASE_URL/api/cold/destination -d '{"endpoint":"https://…","bucket":"ezbase","region":"auto","accessKeyId":"…","secretAccessKey":"…"}'
+curl -X PUT -H "Authorization: Bearer $EZBASE_ADMIN_KEY" -H 'Content-Type: application/json' \
+  $EZBASE_URL/api/cold/collections/market_quotes -d '{"afterDays": 30, "arcticAfterDays": 90}'
+```
+
+- **Save the `key` in the first answer.** ezbase encrypts everything it sends
+  with a key it makes at the first `PUT /api/cold/destination`, and returns it
+  in that answer only. With the key, the objects can be read without ezbase
+  (`docs/ARCTIC.md` has the script). If the `/data` volume is lost, the rows
+  that are away can only be read with this key or from an ezbase backup.
+- The credentials and the key are stored in the instance's database. The API
+  never returns the credentials, and neither is written to a log or a backup.
+- The endpoint must be `https`, except on localhost, a private address or a
+  Docker host without dots (`http://seaweedfs:8333`).
+- `arcticAfterDays` can't be less than `afterDays`. Without a destination,
+  nothing moves.
+- Moving runs in the background, one block at a time: write the object, read
+  it back, compare it, then drop the local copy. A crash at any point loses
+  nothing.
+- `Server-Timing` on a read that used the destination adds
+  `arctic;desc="N requests, B bytes"`. A get by id takes 2 requests. A
+  read across many blocks takes hundreds; keep `arcticAfterDays` past the age
+  your app lists or aggregates.
+- When the destination is down, a read, `PATCH` or backup that needs it returns
+  503. It never returns part of an answer. Every other request goes on as
+  before, saves included.
+- An object that was damaged or changed fails its check, and the read returns
+  503.
+- `PUT` of a row that is away commits at once and brings its original `created`
+  back in the background. `DELETE` by id needs no destination.
+- Taking out `arcticAfterDays` brings the blocks back to cold storage. Taking
+  out the collection brings its rows back hot. `DELETE /api/cold/destination`
+  is refused with 409 while rows are away, and drops the key.
+- **ezbase never deletes or overwrites an object there**, so two instances
+  started from copies of one volume can't damage each other's rows. Objects
+  of rows that came back or were deleted stay until you delete them. Each
+  instance's objects are under one folder, `destination.folder` in
+  `GET /api/cold`; delete it once no row is away and no instance made from a
+  copy of the volume still uses it.
+- A copy of the `/data` volume doesn't contain the rows that are away. An
+  ezbase backup does.
+- Changing the collection's declared `equals` or `orderedBy` fields makes ezbase
+  read its blocks at the destination again to index them by the new fields. Until
+  then, reads by a new field are right but fetch from every block that is away.
+
 Deleting rows does not shrink Postgres' files: the space is reused by new rows,
 so the table stops growing. `REINDEX INDEX CONCURRENTLY` shrinks indexes online;
 only `VACUUM FULL` (which locks the table while it rewrites it) shrinks the
@@ -1082,9 +1138,11 @@ Upload request: `POST` with `multipart/form-data`, field name `file`. Returns `F
 
 | Method | Path | Description |
 |--------|------|-------------|
-| GET | `/cold` | `cold.json`, writable flag, and every declared or cold-holding collection: hot rows/bytes, cold rows/blocks/bytes, `conflicts` (rows a restore to hot found already hot, and when), state (`archiving`, `restoring`, `rekeying`, `waiting for index`, `paused: disk full`) |
+| GET | `/cold` | `cold.json`, writable flag, and every declared or cold-holding collection: hot rows/bytes, cold rows/blocks/bytes, `conflicts` (rows a restore to hot found already hot, and when), state (`archiving`, `restoring`, `rekeying`, `waiting for index`, `paused: disk full`, `destination unreachable`, `destination error`); with arctic storage also `destination` and each collection's `arctic` rows, blocks and bytes |
 | PUT | `/cold` | Replace `cold.json` (409 if read-only); `{ "collections": {} }` brings every row back hot |
-| PUT | `/cold/collections/:col` | `{ "afterDays": n }` or `{ "afterDays": null }` (back hot) |
+| PUT | `/cold/collections/:col` | `{ "afterDays": n, "arcticAfterDays"?: m }` (`null` takes it out, absent keeps it) or `{ "afterDays": null }` (back hot) |
+| PUT | `/cold/destination` | `{ endpoint, bucket, region, accessKeyId, secretAccessKey }`: tested with a trial object, then saved. The first answer holds the encryption `key`, once. 409 if rows are away and the endpoint or bucket changes |
+| DELETE | `/cold/destination` | Forget the destination and its key (409 while rows are away) |
 
 `GET /collections/:col/stats` on a collection with cold rows adds `hot`, `cold`, `afterDays`, `state`; `count` includes cold rows.
 

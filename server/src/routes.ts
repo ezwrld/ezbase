@@ -1087,7 +1087,7 @@ adminRoutes.put('/cold/collections/:collection', async (c) => {
   }
 })
 
-// Where arctic rows go: { endpoint, bucket, region?, accessKeyId, secretAccessKey }. Kept in the database; the keys are never returned
+// Where arctic rows go: { endpoint, bucket, region?, accessKeyId, secretAccessKey }. Kept in the database; the credentials are never returned, the encryption key only by the call that makes it
 adminRoutes.put('/cold/destination', async (c) => {
   const role = c.get('role') || 'anonymous'
   if (role !== 'admin') return c.json({ error: role === 'anonymous' ? 'Unauthorized' : 'Forbidden' }, role === 'anonymous' ? 401 : 403)
@@ -1098,9 +1098,9 @@ adminRoutes.put('/cold/destination', async (c) => {
     return c.json({ error: error instanceof Error ? error.message : 'Invalid destination' }, 400)
   }
   if (!samePlace(next) && (await arcticInUse())) return c.json({ error: 'Rows are at the current destination; bring them back before changing it' }, 409)
-  await saveDestination(next)
+  const key = await saveDestination(next)
   kick()
-  return c.json(destinationInfo())
+  return c.json({ ...destinationInfo(), ...(key && { key }) })
 })
 
 adminRoutes.delete('/cold/destination', async (c) => {
