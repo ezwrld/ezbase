@@ -13,6 +13,50 @@ Pin a release tag (`ghcr.io/ezwrld/ezbase:1.17`) to control when you take upgrad
 
 ---
 
+## v1.33 — 2026-12-25
+
+A restart near the end of a packing pass no longer skips the vacuum and index rebuild that give the packed rows' space back. `GET /api/cold` and the console now say when packing waits for a vacuum, vacuums or rebuilds indexes. This only affects projects that use cold storage (`cold.json`).
+
+### Fixed
+- **A restart late in a pass lost the vacuum and the index rebuild.** They run once at the end of a pass, and what they were owed was kept in memory only. After a restart with no row left that is a week past `afterDays`, there was no pass to finish, so neither ran: the indexes kept their size until a later pass packed at least a tenth of the collection. A restart during the vacuum or the rebuild lost them the same way. ezbase now records in Postgres which packed blocks they have covered. If any are not covered, they run about a minute after the start, and once they have finished they don't run again until more rows are packed.
+- **An interrupted rebuild left a half-built index behind** (`..._ccnew` or `..._ccold`), which took space and was never used. The next rebuild drops it first. A rebuild that loses its database connection is tried again within about an hour.
+- `state` in `GET /api/cold` said `archiving` while packing stood aside for a vacuum, and `null` during its own vacuum and rebuild. It now says `waiting for vacuum`, `vacuuming` and `rebuilding indexes`, and the Documents tab shows the same.
+- The command in the 1.31 entry that lists slow single-document reads found nothing on an instance served under a path (`https://host/some/path/api`). It is corrected there.
+
+### Measured
+131,423 real market quotes in a container on one Mac, 110,592 of them packed, the container killed when no row a week past `afterDays` was left.
+
+| | Before the kill | 1.32, after the restart | 1.33, after the restart |
+|---|---|---|---|
+| Indexes | 59.2 MB | 59.2 MB, nothing ran | 6.9 MB |
+
+The result was the same with a second kill during the vacuum, one during the rebuild, and a rebuild whose connection was cut. Row count and the hash over every row did not change, and the next restart did no work.
+
+### Upgrade considerations
+- **Each collection that already has packed rows is vacuumed once after the upgrade, and its indexes are rebuilt if at least a tenth of its rows are packed.** Older versions kept no record, so this happens even if a pass finished normally. It starts about a minute after the start, or at the end of the pass if one is under way. The vacuum runs at autovacuum's pace and reads and writes go on during both. Rebuilding an index needs free disk for the new copy until the old one is dropped.
+- Code that compares `state` from `GET /api/cold` can now see the three new values.
+- Going back to 1.32 needs nothing: it ignores the new table `_ezbase_cold_reclaimed`.
+
+### Agent prompt
+```
+Update this project to ezbase 1.33 (image ghcr.io/ezwrld/ezbase:1.33). GET {ezbase}/api/health must report "1.33". The SDK is unchanged; nothing to change in the app, indexes.json, cold.json or rules.json.
+If this instance has no cold.json and no packed rows, that is all.
+
+If it packs rows into cold storage:
+1. Before the update, write down the size of each packed collection's indexes (for a database other than default, use db_<database>):
+docker exec <ezbase container> psql postgresql://ezbase:ezbase@localhost:5432/ezbase -c "select pg_size_pretty(pg_indexes_size('db_default.\"col_<collection>\"'))"
+2. You can update in the middle of a pass. Follow "state" with:
+curl -s {ezbase}/api/cold -H "Authorization: Bearer <admin key>"
+If rows a week past afterDays are still hot, "state" returns to "archiving" and the vacuum and rebuild follow when the pass ends. Otherwise "state" goes to "vacuuming" about a minute after the start, then to "rebuilding indexes" if at least a tenth of the rows are packed, then to null. On a big collection this can take a long time.
+3. When it is done, the log has the index sizes before and after:
+docker exec <ezbase container> grep -ah "ezbase: rebuilt" /var/log/supervisor/server.log
+and this lists every collection it has covered:
+docker exec <ezbase container> psql postgresql://ezbase:ezbase@localhost:5432/ezbase -c "select * from db_default._ezbase_cold_reclaimed"
+If the log says "ezbase: rebuilding ... failed" instead, report that line.
+```
+
+---
+
 ## v1.32 — 2026-12-25
 
 A read of a packed row, a packing pass or its vacuum no longer waits forever for a database connection. This only affects projects that use cold storage (`cold.json`).
@@ -91,7 +135,7 @@ Update this project to ezbase 1.31 (image ghcr.io/ezwrld/ezbase:1.31). GET {ezba
 What you would have noticed before: now and then a read of one document took seconds, about as long as a slow request (such as /stats on a big collection) running at the same moment, and the same read was fast when repeated.
 
 To check it, list the single-document reads that took a second or more. Run this before the update, because a new container starts with an empty log, and again after a day of normal traffic on 1.31:
-docker exec <ezbase container> sh -c "grep -ahE -- '--> GET /api/(db/[^/]+/)?collections/[^/ ?]+/[^/ ?]+ ' /var/log/supervisor/server.log* | grep -avE '/(stats|shapes|indexes|permissions|sse) ' | grep -avE '[0-9]ms *$' | sort | uniq -c | sort -rn | head -20"
+docker exec <ezbase container> sh -c "grep -ahE -- '--> GET [^ ?]*/api/(db/[^/]+/)?collections/[^/ ?]+/[^/ ?]+ ' /var/log/supervisor/server.log* | grep -avE '/(stats|shapes|indexes|permissions|sse) ' | grep -avE '[0-9]ms *$' | sort | uniq -c | sort -rn | head -20"
 The last column is the time in whole seconds. The log keeps the newest 500 MB or so.
 
 After the update that list should be empty or nearly so. If slow reads remain, look at what Postgres is doing while one happens:
