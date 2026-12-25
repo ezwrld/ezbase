@@ -356,8 +356,14 @@ realtime. Cold reads are slower; hot reads and writes are not.
   collection's most-declared `equals` field, so one game's rows share a few
   blocks.
 - Packing works about 3% of the time and bringing rows back a tenth of it, and
-  both pause while Postgres vacuums the collection. A large collection's first
+  both pause while Postgres vacuums the collection (`waiting for vacuum`; an
+  `ANALYZE` or an index build on it counts too). A large collection's first
   pass takes hours. Start it away from restarts and bulk writes.
+- After a pass the collection is vacuumed (`vacuuming`), and when the pass took
+  a tenth of its rows or more, its indexes are rebuilt (`rebuilding indexes`),
+  which gives their space back to the disk. A restart before that has finished
+  delays it: it runs once, about a minute after the start or at the end of the
+  resumed pass.
 - Updating, replacing, or deleting a cold row brings it back hot first.
 - A row found both hot and cold (left by an interrupted restore on 1.27/1.28)
   reads as its hot copy, the newer one, in every read and backup; deleting it
@@ -422,6 +428,10 @@ curl -X PUT -H "Authorization: Bearer $EZBASE_ADMIN_KEY" -H 'Content-Type: appli
 - Moving runs in the background, one block at a time: write the object, read
   it back, compare it, then drop the local copy. A crash at any point loses
   nothing.
+- After a move the table that held the blocks is vacuumed (`vacuuming`), and
+  its indexes are rebuilt when they hold more than twice what they need
+  (`rebuilding indexes`). A restart before that has finished delays it. Blocks
+  that come back start no vacuum or rebuild of the hot table.
 - `Server-Timing` on a read that used the destination adds
   `arctic;desc="N requests, B bytes"`. A get by id takes 2 requests. A
   read across many blocks takes hundreds; keep `arcticAfterDays` past the age
@@ -1141,7 +1151,7 @@ Upload request: `POST` with `multipart/form-data`, field name `file`. Returns `F
 
 | Method | Path | Description |
 |--------|------|-------------|
-| GET | `/cold` | `cold.json`, writable flag, and every declared or cold-holding collection: hot rows/bytes, cold rows/blocks/bytes, `conflicts` (rows a restore to hot found already hot, and when), state (`archiving`, `restoring`, `rekeying`, `waiting for index`, `paused: disk full`, `destination unreachable`, `destination error`); with arctic storage also `destination` and each collection's `arctic` rows, blocks and bytes |
+| GET | `/cold` | `cold.json`, writable flag, and every declared or cold-holding collection: hot rows/bytes, cold rows/blocks/bytes, `conflicts` (rows a restore to hot found already hot, and when), state (`archiving`, `restoring`, `rekeying`, `waiting for vacuum`, `vacuuming`, `rebuilding indexes`, `waiting for index`, `paused: disk full`, `moving to arctic`, `bringing back from arctic`, `waiting for destination`, `destination unreachable`, `destination error`); with arctic storage also `destination` and each collection's `arctic` rows, blocks and bytes |
 | PUT | `/cold` | Replace `cold.json` (409 if read-only); `{ "collections": {} }` brings every row back hot |
 | PUT | `/cold/collections/:col` | `{ "afterDays": n, "arcticAfterDays"?: m }` (`null` takes it out, absent keeps it) or `{ "afterDays": null }` (back hot) |
 | PUT | `/cold/destination` | `{ endpoint, bucket, region, accessKeyId, secretAccessKey }`: tested with a trial object, then saved. The first answer holds the encryption `key`, once. 409 if rows are away and the endpoint or bucket changes |

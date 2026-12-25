@@ -13,9 +13,9 @@ Pin a release tag (`ghcr.io/ezwrld/ezbase:1.17`) to control when you take upgrad
 
 ---
 
-## v1.33 — unreleased
+## v1.34 — unreleased
 
-Rows that cold storage has packed can move on to an S3-compatible bucket, rented or your own, encrypted before they leave. The same queries return the same rows. About 10 bytes per row stay on ezbase's disk, where 1.32 keeps 105. It is off until an admin sets a destination and a collection in `cold.json` asks for it.
+Rows that cold storage has packed can move on to an S3-compatible bucket, rented or your own, encrypted before they leave. The same queries return the same rows. About 10 bytes per row stay on ezbase's disk, where 1.33 keeps 105. It is off until an admin sets a destination and a collection in `cold.json` asks for it.
 
 ### Added
 - **Arctic storage.** `arcticAfterDays` beside `afterDays` in `cold.json` sends a collection's cold blocks to the instance's destination, set once with `PUT /api/cold/destination`. ezbase writes each block, reads it back and compares it before it drops the local copy, so a crash at any point loses no row. A read fetches only the pieces of about 64 rows it needs, by byte range. See `docs/ARCTIC.md`.
@@ -39,19 +39,21 @@ Rows that cold storage has packed can move on to an S3-compatible bucket, rented
 An old row takes 10.5 bytes on ezbase's disk and 51 at the destination, against 105 cold. While all 1,920 blocks moved out under a production write load, lists of the newest 10,000 rows took 59.4 / 69.8 ms, against 60.6 / 71.3 and 59.5 / 67.7 with nothing moving, and saves took 0.7 / 3.3 ms, against 1.0 / 3.5 and 0.7 / 3.1.
 
 ### Upgrade considerations
-- Nothing turns arctic storage on. Without a destination and `arcticAfterDays`, cold storage works as in 1.32, and so does an instance without `cold.json`.
+- Nothing turns arctic storage on. Without a destination and `arcticAfterDays`, cold storage works as in 1.33, and so does an instance without `cold.json`.
 - **Save the key.** It is in the first answer to `PUT /api/cold/destination` and in no later one. If the `/data` volume is lost, the rows that are away can only be read with that key or from an ezbase backup.
 - **A copy of the `/data` volume does not contain the rows that are away.** An ezbase backup does; it fetches every one of them, so it needs the destination and takes as long as the network needs.
 - **ezbase never deletes its objects.** Rows that came back or were deleted stay in the bucket, encrypted, until you delete the instance's folder. If a deleted row must be gone everywhere, bring the collection back, delete the folder and set the destination again for a new key.
 - **Restoring a backup needs disk space for every old row.** Rows that were away or cold come back hot, at full size: 1,925 bytes each in the measured collection, where 10.5 stay here while they are away. They shrink again only after the new instance has packed and moved them. `gunzip -c backup.tar.gz | wc -c` is a good estimate: 10.5 GB of documents restored to an 8.9 GB table and 2.3 GB of indexes.
-- **1.32 and older cannot read rows that are away.** To go back, bring them back first and wait until `arctic.rows` is 0.
+- **1.33 and older cannot read rows that are away.** To go back, bring them back first and wait until `arctic.rows` is 0.
 - Reads of rows that are away cost a network round trip or more. A get by id makes 2 requests. A read across many blocks makes hundreds, so keep `arcticAfterDays` past the age the app lists or aggregates.
-- Moving frees space inside Postgres's files for new rows. The hot table's file keeps its size, as in 1.32.
+- After a move ezbase vacuums the table that held the blocks and rebuilds its indexes when they hold more than twice what they need, so that disk comes back. The hot table's file keeps its size, as in 1.33. A restart only delays this work: a row named `_ezbase_cold` in `_ezbase_cold_reclaimed` says it is done.
+- Rows that come back from the destination to cold storage start no vacuum or index rebuild of the hot table.
+- Code that compares `state` from `GET /api/cold` can now also see `moving to arctic`, `bringing back from arctic`, `waiting for destination`, `destination unreachable` and `destination error`.
 - A change to the collection's declared `equals` or `orderedBy` fields makes ezbase read every block that is away once more.
 
 ### Agent prompt
 ```
-Update this project to ezbase 1.33 (image ghcr.io/ezwrld/ezbase:1.33). GET {ezbase}/api/health must report "1.33". The SDK is unchanged; nothing to change in the app or rules.json.
+Update this project to ezbase 1.34 (image ghcr.io/ezwrld/ezbase:1.34). GET {ezbase}/api/health must report "1.34". The SDK is unchanged; nothing to change in the app or rules.json.
 Don't go back to an older image while rows are away: bring them back first (UNDO below).
 
 Rows only leave the disk if you do the steps below. Do them only if the person running this project asked for arctic storage and gave you a bucket: on dev first, and on production only with their separate go.
@@ -71,7 +73,7 @@ TURN ON
 
 WATCH
 - curl -s -H "Authorization: Bearer $ADMIN_KEY" $EZBASE/api/cold
-  state shows "moving to arctic", then null. arctic.rows rises and cold.rows falls.
+  state shows "moving to arctic", then "vacuuming", "rebuilding indexes" if the indexes shrank enough, then null. arctic.rows rises and cold.rows falls.
   "destination unreachable" or "destination error" means nothing moves until it answers again; the server log has the reason.
 - When it finishes, /stats count must equal the count from step 2 plus rows created and minus rows deleted since.
 - Compare the app's save and read times with the hour before. Server-Timing shows arctic;desc="N requests, B bytes" on each read that went to the destination.
@@ -82,8 +84,52 @@ WATCH
 UNDO
 - Back to cold storage on this disk: the same call with -d '{"afterDays": 30, "arcticAfterDays": null}'. All the way hot: -d '{"afterDays": null}'.
   Wait for arctic.rows 0. Reads stay correct throughout.
-- Before running an older image: arctic.rows 0 for 1.29 to 1.32, cold.rows 0 as well for anything older.
+- Before running an older image: arctic.rows 0 for 1.29 to 1.33, cold.rows 0 as well for anything older.
 - Then DELETE $EZBASE/api/cold/destination, and empty the instance's folder in the bucket (destination.folder in GET /api/cold) once no instance made from a copy of this volume needs it.
+```
+
+---
+
+## v1.33 — 2026-12-25
+
+A restart near the end of a packing pass no longer skips the vacuum and index rebuild that give the packed rows' space back. `GET /api/cold` and the console now say when packing waits for a vacuum, vacuums or rebuilds indexes. This only affects projects that use cold storage (`cold.json`).
+
+### Fixed
+- **A restart late in a pass lost the vacuum and the index rebuild.** They run once at the end of a pass, and what they were owed was kept in memory only. After a restart with no row left that is a week past `afterDays`, there was no pass to finish, so neither ran: the indexes kept their size until a later pass packed at least a tenth of the collection. A restart during the vacuum or the rebuild lost them the same way. ezbase now records in Postgres which packed blocks they have covered. If any are not covered, they run about a minute after the start, and once they have finished they don't run again until more rows are packed.
+- **An interrupted rebuild left a half-built index behind** (`..._ccnew` or `..._ccold`), which took space and was never used. The next rebuild drops it first. A rebuild that loses its database connection is tried again within about an hour.
+- `state` in `GET /api/cold` said `archiving` while packing stood aside for a vacuum, and `null` during its own vacuum and rebuild. It now says `waiting for vacuum`, `vacuuming` and `rebuilding indexes`, and the Documents tab shows the same.
+- The command in the 1.31 entry that lists slow single-document reads found nothing on an instance served under a path (`https://host/some/path/api`). It is corrected there.
+
+### Measured
+131,423 real market quotes in a container on one Mac, 110,592 of them packed, the container killed when no row a week past `afterDays` was left.
+
+| | Before the kill | 1.32, after the restart | 1.33, after the restart |
+|---|---|---|---|
+| Indexes | 59.2 MB | 59.2 MB, nothing ran | 6.9 MB |
+
+The result was the same with a second kill during the vacuum, one during the rebuild, and a rebuild whose connection was cut. Row count and the hash over every row did not change, and the next restart did no work.
+
+### Upgrade considerations
+- **Each collection that already has packed rows is vacuumed once after the upgrade, and its indexes are rebuilt if at least a tenth of its rows are packed.** Older versions kept no record, so this happens even if a pass finished normally. It starts about a minute after the start, or at the end of the pass if one is under way. The vacuum runs at autovacuum's pace and reads and writes go on during both. Rebuilding an index needs free disk for the new copy until the old one is dropped.
+- Code that compares `state` from `GET /api/cold` can now see the three new values.
+- Going back to 1.32 needs nothing: it ignores the new table `_ezbase_cold_reclaimed`.
+
+### Agent prompt
+```
+Update this project to ezbase 1.33 (image ghcr.io/ezwrld/ezbase:1.33). GET {ezbase}/api/health must report "1.33". The SDK is unchanged; nothing to change in the app, indexes.json, cold.json or rules.json.
+If this instance has no cold.json and no packed rows, that is all.
+
+If it packs rows into cold storage:
+1. Before the update, write down the size of each packed collection's indexes (for a database other than default, use db_<database>):
+docker exec <ezbase container> psql postgresql://ezbase:ezbase@localhost:5432/ezbase -c "select pg_size_pretty(pg_indexes_size('db_default.\"col_<collection>\"'))"
+2. You can update in the middle of a pass. Follow "state" with:
+curl -s {ezbase}/api/cold -H "Authorization: Bearer <admin key>"
+If rows a week past afterDays are still hot, "state" returns to "archiving" and the vacuum and rebuild follow when the pass ends. Otherwise "state" goes to "vacuuming" about a minute after the start, then to "rebuilding indexes" if at least a tenth of the rows are packed, then to null. On a big collection this can take a long time.
+3. When it is done, the log has the index sizes before and after:
+docker exec <ezbase container> grep -ah "ezbase: rebuilt" /var/log/supervisor/server.log
+and this lists every collection it has covered:
+docker exec <ezbase container> psql postgresql://ezbase:ezbase@localhost:5432/ezbase -c "select * from db_default._ezbase_cold_reclaimed"
+If the log says "ezbase: rebuilding ... failed" instead, report that line.
 ```
 
 ---
@@ -166,7 +212,7 @@ Update this project to ezbase 1.31 (image ghcr.io/ezwrld/ezbase:1.31). GET {ezba
 What you would have noticed before: now and then a read of one document took seconds, about as long as a slow request (such as /stats on a big collection) running at the same moment, and the same read was fast when repeated.
 
 To check it, list the single-document reads that took a second or more. Run this before the update, because a new container starts with an empty log, and again after a day of normal traffic on 1.31:
-docker exec <ezbase container> sh -c "grep -ahE -- '--> GET /api/(db/[^/]+/)?collections/[^/ ?]+/[^/ ?]+ ' /var/log/supervisor/server.log* | grep -avE '/(stats|shapes|indexes|permissions|sse) ' | grep -avE '[0-9]ms *$' | sort | uniq -c | sort -rn | head -20"
+docker exec <ezbase container> sh -c "grep -ahE -- '--> GET [^ ?]*/api/(db/[^/]+/)?collections/[^/ ?]+/[^/ ?]+ ' /var/log/supervisor/server.log* | grep -avE '/(stats|shapes|indexes|permissions|sse) ' | grep -avE '[0-9]ms *$' | sort | uniq -c | sort -rn | head -20"
 The last column is the time in whole seconds. The log keeps the newest 500 MB or so.
 
 After the update that list should be empty or nearly so. If slow reads remain, look at what Postgres is doing while one happens:

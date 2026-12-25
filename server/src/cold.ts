@@ -84,7 +84,12 @@ type Conflicts = { rows: number; last: number | null }
 const conflicts = new Map<string, Conflicts>()
 const declaredSince = new Map<string, number>()
 const lastPass = new Map<string, number>()
-type Activity = { state: 'archiving' | 'restoring' | 'rekeying' | 'moving to arctic' | 'bringing back from arctic' | 'waiting for index' | 'waiting for destination' | typeof UNREACHABLE | typeof REFUSED | 'paused: disk full'; since: number }
+type Activity = {
+  state:
+    | 'archiving' | 'restoring' | 'rekeying' | 'waiting for vacuum' | 'vacuuming' | 'rebuilding indexes' | 'waiting for index' | 'paused: disk full'
+    | 'moving to arctic' | 'bringing back from arctic' | 'waiting for destination' | typeof UNREACHABLE | typeof REFUSED
+  since: number
+}
 const activity = new Map<string, Activity>()
 let chain: Promise<void> = Promise.resolve()
 
@@ -263,6 +268,7 @@ async function ensureColdTable(database: string) {
   if (ensuredTables.has(database)) return
   const table = coldTable(database)
   await sql.unsafe(`CREATE TABLE IF NOT EXISTS ${conflictTable(database)} (collection TEXT PRIMARY KEY, rows BIGINT NOT NULL, last_at BIGINT NOT NULL)`)
+  await sql.unsafe(`CREATE TABLE IF NOT EXISTS ${reclaimedTable(database)} (collection TEXT PRIMARY KEY, archived_at BIGINT NOT NULL)`)
   const [{ exists }] = await sql<{ exists: boolean }[]>`SELECT to_regclass(${table}) IS NOT NULL AS exists`
   if (!exists) await createColdTable(database)
   const [{ pieced }] = await sql<{ pieced: boolean }[]>`
@@ -341,6 +347,13 @@ const UNSETTLED = 'public._ezbase_arctic_unsettled'
 
 /** Rows a restore found both hot and cold, per collection: the hot copy was kept. Survives restarts and recreated containers. */
 const conflictTable = (database: string) => `${schemaName(database)}."_ezbase_cold_conflicts"`
+
+/**
+ * Per collection, the newest block whose rows' space the hot table and its indexes have given back.
+ * The row `_ezbase_cold` is there while the block table owes nothing for blocks that moved to the
+ * destination: a move takes it out, a finished `shrink` puts it back.
+ */
+const reclaimedTable = (database: string) => `${schemaName(database)}."_ezbase_cold_reclaimed"`
 
 async function recordConflicts(tx: Tx, database: string, collection: string, rows: number) {
   if (!rows) return
@@ -786,7 +799,8 @@ function sortFields(collection: string): { cluster: string | null; order: string
 
 /**
  * Packs lines into a block and writes it: a new row, over the block `id`, or as a new row under the
- * id `returning` had in the arctic table. Within the block, rows
+ * id `returning` has in the arctic table, with the `archived_at` it left with: its rows left the hot
+ * table then, so `reclaim` owes nothing new for them. Within the block, rows
  * one read wants together lie in neighbouring pieces, in the order it wants them.
  */
 async function writeBlock(tx: Tx, database: string, collection: string, lines: Line[], id: string | null, returning?: string): Promise<{ bytes: number; raw: number }> {
@@ -820,7 +834,7 @@ async function writeBlock(tx: Tx, database: string, collection: string, lines: L
   const columns = `rows, raw_bytes, created_min, created_max, updated_min, updated_max, ids, keys, masks, bounds, pieces, checksum, payload`
   const values = `$2, $3, $4, $5, $6, $7, $8::bigint[], $9::bigint[], $10::bigint[], $11::jsonb, $12::json, $13, $14`
   const params = [sorted.length, rawBytes, ...created, ...updated, ids, meta.keys, meta.masks, bounds, pieces, checksumOf(payload), payload]
-  if (returning) await tx.unsafe(`INSERT INTO ${coldTable(database)} (collection, ${columns}, archived_at, id) VALUES ($1, ${values}, $15, $16)`, [collection, ...params, Date.now(), returning] as any[])
+  if (returning) await tx.unsafe(`INSERT INTO ${coldTable(database)} (collection, ${columns}, archived_at, id) SELECT $1, ${values}, archived_at, id FROM ${arcticTable(database)} WHERE id = $15`, [collection, ...params, returning] as any[])
   else if (id === null) await tx.unsafe(`INSERT INTO ${coldTable(database)} (collection, ${columns}, archived_at) VALUES ($1, ${values}, $15)`, [collection, ...params, Date.now()] as any[])
   else await tx.unsafe(`UPDATE ONLY ${coldTable(database)} SET (${columns}) = (${values}) WHERE id = $1`, [id, ...params] as any[])
   return { bytes: payload.length, raw: rawBytes }
@@ -2186,7 +2200,16 @@ const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
  */
 async function rest(database: string, collection: string, t0: number, times: number) {
   await sleep(Math.max(20, times * (performance.now() - t0)))
-  while (await vacuuming(database, collection)) await sleep(VACUUM_POLL_MS)
+  if (!(await vacuuming(database, collection))) return
+  const key = keyOf(database, collection)
+  const paused = activity.get(key)!
+  activity.set(key, { state: 'waiting for vacuum', since: Date.now() })
+  try {
+    do await sleep(VACUUM_POLL_MS)
+    while (await vacuuming(database, collection))
+  } finally {
+    activity.set(key, paused)
+  }
 }
 
 /** Read from the lock VACUUM holds: Postgres shows autovacuum's progress only to a role that may read every session's statistics. */
@@ -2224,10 +2247,10 @@ async function archive(database: string, collection: string, afterDays: number) 
   const [due] = await sql.unsafe(`SELECT 1 FROM ${hot} WHERE created_at < $1 AND updated_at < $1 LIMIT 1`, [cutoff - BATCH_MS])
   if (!due) {
     lastPass.set(key, Date.now())
+    await reclaim(database, collection)
     return
   }
   activity.set(key, { state: 'archiving', since: Date.now() })
-  const [{ rows: hotBefore }] = await sql<{ rows: number }[]>`SELECT greatest(reltuples, 0)::float8 AS rows FROM pg_class WHERE oid = ${hot}::regclass`
   const field = clusterField(collection)
   const sortKey = field ? `data->>'${field}'` : 'NULL::text'
   let after: { created: string; id: string } | null = null
@@ -2275,16 +2298,40 @@ async function archive(database: string, collection: string, afterDays: number) 
     activity.delete(key)
   }
   lastPass.set(key, Date.now())
-  if (moved) {
-    console.log(`ezbase: archived ${moved} rows of ${database}.${collection}`)
-    // The moved rows' space is vacuumed here, before the next collection starts, at autovacuum's pace.
-    // Unthrottled, or overlapping the autovacuums of several freshly archived tables, the write-back held every commit behind it.
+  if (moved) console.log(`ezbase: archived ${moved} rows of ${database}.${collection}`)
+  await reclaim(database, collection)
+}
+
+/**
+ * Gives back the space of the rows packed since this last finished: a vacuum, and an index rebuild when
+ * they were a large share of the collection. What is owed is read from the blocks, so a restart during
+ * the pass, the vacuum or the rebuild only delays it. It runs before the next collection starts, at
+ * autovacuum's pace: unthrottled, or overlapping the autovacuums of several freshly archived tables,
+ * the write-back held every commit behind it.
+ */
+async function reclaim(database: string, collection: string) {
+  const [{ rows, newest }] = await sql.unsafe<{ rows: number; newest: string | null }[]>(
+    `SELECT sum(rows)::float8 AS rows, max(archived_at) AS newest FROM ${coldTable(database)}
+     WHERE collection = $1 AND archived_at > coalesce((SELECT archived_at FROM ${reclaimedTable(database)} WHERE collection = $1), 0)`, [collection])
+  if (newest === null) return
+  const key = keyOf(database, collection)
+  const hot = qualifiedTableName(database, collection)
+  activity.set(key, { state: 'vacuuming', since: Date.now() })
+  try {
     await maintenance(async (conn) => {
       await conn.unsafe(`SET vacuum_cost_delay = '2ms'; SET vacuum_cost_limit = 200`)
-      await conn.unsafe(`VACUUM (ANALYZE) ${qualifiedTableName(database, collection)}`)
+      await conn.unsafe(`VACUUM (ANALYZE) ${hot}`)
       await conn.unsafe(`ANALYZE ${coldTable(database)}`)
-      if (moved >= hotBefore * REINDEX_FRACTION) await reindex(conn, database, `col_${collection}`)
+      const [left] = await conn<{ rows: number }[]>`SELECT greatest(reltuples, 0)::float8 AS rows FROM pg_class WHERE oid = ${hot}::regclass`
+      if (rows < (left.rows + rows) * REINDEX_FRACTION) return
+      activity.set(key, { state: 'rebuilding indexes', since: Date.now() })
+      await reindex(conn, database, `col_${collection}`)
     })
+    await sql.unsafe(
+      `INSERT INTO ${reclaimedTable(database)} (collection, archived_at) VALUES ($1, $2)
+       ON CONFLICT (collection) DO UPDATE SET archived_at = EXCLUDED.archived_at`, [collection, newest])
+  } finally {
+    activity.delete(key)
   }
 }
 
@@ -2308,6 +2355,7 @@ async function maintenance<T>(fn: (conn: postgres.ReservedSql<{}>) => Promise<T>
  * space to the disk without blocking reads or writes.
  */
 async function reindex(conn: postgres.ReservedSql<{}>, database: string, table: string) {
+  await dropHalfBuilt(conn, database, table)
   const indexes = await conn<{ name: string; bytes: string }[]>`
     SELECT c.relname AS name, pg_relation_size(c.oid) AS bytes
     FROM pg_index i
@@ -2327,11 +2375,20 @@ async function reindex(conn: postgres.ReservedSql<{}>, database: string, table: 
       after += Number(row.bytes)
     } catch (error) {
       console.error(`ezbase: rebuilding ${database}.${name} failed:`, error)
-      // A failed concurrent rebuild leaves an invalid copy that would only take space.
-      await conn.unsafe(`DROP INDEX CONCURRENTLY IF EXISTS ${schemaName(database)}."${name}_ccnew"`).catch(() => {})
+      await dropHalfBuilt(conn, database, table)
     }
   }
   if (before) console.log(`ezbase: rebuilt ${database}.${table} indexes: ${before} → ${after} bytes`)
+}
+
+/** Drops the invalid copies a failed or interrupted concurrent rebuild leaves behind: they take space and every write updates them. */
+async function dropHalfBuilt(conn: postgres.ReservedSql<{}>, database: string, table: string) {
+  const copies = await conn<{ name: string }[]>`
+    SELECT c.relname AS name
+    FROM pg_index i
+    JOIN pg_class c ON c.oid = i.indexrelid
+    WHERE i.indrelid = ${`${schemaName(database)}."${table}"`}::regclass AND NOT i.indisvalid AND c.relname ~ '_cc(new|old)[0-9]*$'`
+  for (const { name } of copies) await conn.unsafe(`DROP INDEX CONCURRENTLY IF EXISTS ${schemaName(database)}."${name}"`)
 }
 
 /**
@@ -2454,8 +2511,11 @@ async function moveOut(database: string, collection: string, afterDays: number) 
   const due = await sql.unsafe<{ id: string }[]>(
     `SELECT id FROM ONLY ${coldTable(database)} WHERE collection = $1 AND created_max < $2 AND updated_max < $2 AND pieces IS NOT NULL ORDER BY id`, [collection, cutoff])
   if (!due.length) {
-    activity.delete(key)
-    if (arcticDatabases.has(database) && (await wasted(sql, database)).any) await maintenance((conn) => shrink(conn, database))
+    if (activity.get(key)?.state === 'waiting for destination') activity.delete(key)
+    if (arcticDatabases.has(database)) {
+      const [covered] = await sql.unsafe(`SELECT 1 FROM ${reclaimedTable(database)} WHERE collection = '_ezbase_cold'`)
+      if (!covered || (await wasted(sql, database)).any) await shrink(database, collection)
+    }
     return
   }
   try {
@@ -2465,6 +2525,7 @@ async function moveOut(database: string, collection: string, afterDays: number) 
     lastPass.delete(key)
     return
   }
+  await sql.unsafe(`DELETE FROM ${reclaimedTable(database)} WHERE collection = '_ezbase_cold'`)
   activity.set(key, { state: 'moving to arctic', since: Date.now() })
   let moved = 0
   try {
@@ -2475,11 +2536,14 @@ async function moveOut(database: string, collection: string, afterDays: number) 
       await rest(database, collection, t0, 4)
     }
   } finally {
-    activity.delete(key)
+    try {
+      if (moved) await refileIds(database, collection)
+    } finally {
+      activity.delete(key)
+    }
     if (moved) {
       console.log(`ezbase: moved ${moved} blocks of ${database}.${collection} to the destination`)
-      await refileIds(database, collection)
-      await maintenance((conn) => shrink(conn, database))
+      await shrink(database, collection)
     }
   }
 }
@@ -2555,22 +2619,36 @@ async function wasted(conn: Pick<postgres.Sql<{}>, 'unsafe'>, database: string) 
  * Gives the disk back what moved-out blocks took. VACUUM only cuts free pages off the end of a table,
  * and the blocks still here sit there, so when they fill less than half of it they are written again first.
  */
-async function shrink(conn: postgres.ReservedSql<{}>, database: string) {
+async function shrink(database: string, collection: string) {
+  const key = keyOf(database, collection)
   const cold = coldTable(database)
-  await conn.unsafe(`SET vacuum_cost_delay = '2ms'; SET vacuum_cost_limit = 200`)
-  await conn.unsafe(`VACUUM ${cold}`)
-  if ((await wasted(conn, database)).table) {
-    const blocks = await conn.unsafe<{ id: string }[]>(`SELECT id FROM ONLY ${cold} ORDER BY id DESC`)
-    for (const { id } of blocks) {
-      const t0 = performance.now()
-      await conn.unsafe(`UPDATE ONLY ${cold} SET payload = payload || ''::bytea, ids = ids || '{}'::bigint[], keys = keys || '{}'::bigint[], masks = masks || '{}'::bigint[] WHERE id = $1`, [id])
-      await sleep(Math.max(20, 4 * (performance.now() - t0)))
-    }
-    await conn.unsafe(`VACUUM ${cold}`)
+  const before = activity.get(key)
+  activity.set(key, { state: 'vacuuming', since: Date.now() })
+  try {
+    await maintenance(async (conn) => {
+      await conn.unsafe(`SET vacuum_cost_delay = '2ms'; SET vacuum_cost_limit = 200`)
+      await dropHalfBuilt(conn, database, '_ezbase_cold')
+      await conn.unsafe(`VACUUM ${cold}`)
+      if ((await wasted(conn, database)).table) {
+        const blocks = await conn.unsafe<{ id: string }[]>(`SELECT id FROM ONLY ${cold} ORDER BY id DESC`)
+        for (const { id } of blocks) {
+          const t0 = performance.now()
+          await conn.unsafe(`UPDATE ONLY ${cold} SET payload = payload || ''::bytea, ids = ids || '{}'::bigint[], keys = keys || '{}'::bigint[], masks = masks || '{}'::bigint[] WHERE id = $1`, [id])
+          await sleep(Math.max(20, 4 * (performance.now() - t0)))
+        }
+        await conn.unsafe(`VACUUM ${cold}`)
+      }
+      await conn.unsafe(`VACUUM (ANALYZE) ${arcticTable(database)}`)
+      await conn.unsafe(`ANALYZE ${cold}`)
+      if (!(await wasted(conn, database)).indexes) return
+      activity.set(key, { state: 'rebuilding indexes', since: Date.now() })
+      await reindex(conn, database, '_ezbase_cold')
+    })
+    await sql.unsafe(`INSERT INTO ${reclaimedTable(database)} (collection, archived_at) VALUES ('_ezbase_cold', $1) ON CONFLICT DO NOTHING`, [Date.now()])
+  } finally {
+    if (before) activity.set(key, before)
+    else activity.delete(key)
   }
-  if ((await wasted(conn, database)).indexes) await reindex(conn, database, '_ezbase_cold')
-  await conn.unsafe(`VACUUM (ANALYZE) ${arcticTable(database)}`)
-  await conn.unsafe(`ANALYZE ${cold}`)
 }
 
 let settling: Promise<void> | null = null

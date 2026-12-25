@@ -79,6 +79,10 @@ When the collection's declared `equals` or `orderedBy` fields change in `indexes
 
 One block at a time: write the object, read it back, compare it byte for byte, then swap the local payload for the object's name in one transaction. An interrupted move leaves the block local and at most one unused object. ezbase moves blocks a fifth of the time and rests for the other four fifths, so recent reads keep their speed. Changing `arcticAfterDays` during a move stops it after the current block; the next pass uses the new age.
 
+When the last due block has moved, ezbase vacuums the table that held them (`vacuuming` in `GET /api/cold`) and rebuilds its indexes if they hold more than twice what they need (`rebuilding indexes`). Before the first block moves it deletes the row `_ezbase_cold` from `_ezbase_cold_reclaimed`, and it writes the row again once this work has finished. A restart in between only delays the work: it runs about a minute after the start.
+
+A block keeps the time it was packed when it leaves and when it comes back. The vacuum and index rebuild that a packing pass owes the hot table are counted from those times, so they still run if the blocks leave first, and blocks that come back don't start them again.
+
 Taking out `arcticAfterDays` (`null` in the `PUT`; leaving it out of the body keeps it) brings the blocks back to cold storage; taking out the collection brings its rows back to the hot table.
 
 ## Objects are never deleted

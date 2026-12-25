@@ -1,8 +1,10 @@
 import { useCallback, useEffect, useState } from 'react'
-import { Loader2, Snowflake } from 'lucide-react'
+import { Loader2, Pause, Snowflake } from 'lucide-react'
 import { api, bytes, dbBase, num } from '@/lib/api'
 
-type State = 'archiving' | 'restoring' | 'rekeying' | 'waiting for index' | 'paused: disk full' | null
+type State =
+  | 'archiving' | 'restoring' | 'rekeying' | 'waiting for vacuum' | 'vacuuming' | 'rebuilding indexes' | 'waiting for index' | 'paused: disk full'
+  | 'moving to arctic' | 'bringing back from arctic' | 'waiting for destination' | 'destination unreachable' | 'destination error' | null
 type Stats = {
   count: number
   hot?: { rows: number; bytes: number }
@@ -11,6 +13,8 @@ type Stats = {
   state?: State
   writable?: boolean
 }
+
+const WORKING: State[] = ['archiving', 'restoring', 'rekeying', 'vacuuming', 'rebuilding indexes', 'moving to arctic', 'bringing back from arctic']
 
 const HOT = '#3f3f46'
 const COLD = '#7dd3fc'
@@ -122,7 +126,7 @@ export function ColdStorage({ database, collection }: { database: string; collec
     </form>
   )
 
-  if (!on && !cold?.rows) {
+  if (!on && !cold?.rows && !stats.state) {
     return (
       <div className="flex items-center px-6 pb-2 text-xs">
         {editing ? editor : (
@@ -154,9 +158,13 @@ export function ColdStorage({ database, collection }: { database: string; collec
           </div>
         )}
         <div className="flex items-center gap-3">
-          {stats.state === 'archiving' || stats.state === 'restoring' || stats.state === 'rekeying' ? (
+          {stats.state && WORKING.includes(stats.state) ? (
             <span className="flex items-center gap-1.5 text-sky-700">
               <Loader2 className="h-3 w-3 animate-spin" /> {stats.state}
+            </span>
+          ) : stats.state === 'waiting for vacuum' || stats.state === 'waiting for destination' ? (
+            <span className="flex items-center gap-1.5 text-zinc-500">
+              <Pause className="h-3 w-3" /> {stats.state}
             </span>
           ) : stats.state === 'waiting for index' ? (
             <span className="flex items-center gap-2 text-amber-700">
