@@ -2468,7 +2468,7 @@ async function moveOut(database: string, collection: string, afterDays: number) 
   let moved = 0
   try {
     for (const { id } of due) {
-      if (!(present && file.collections[collection]?.arcticAfterDays !== undefined)) break
+      if (!present || file.collections[collection]?.arcticAfterDays !== afterDays) break
       const t0 = performance.now()
       if (await moveBlock(database, collection, id)) moved++
       await rest(database, collection, t0, 4)
