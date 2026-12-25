@@ -90,9 +90,9 @@ WATCH
   state goes to "archiving", then null when the pass is done. cold.rows rises as rows are packed.
   "waiting for index" means step 2 is not done. "paused: disk full" means free some disk.
   Packing is slow on purpose: 7.8M rows on a copy of Aura's data would take an estimated 4 to 5 hours.
-  cold.rows stands still while Postgres vacuums the collection; that is expected. After the pass, a VACUUM and an index rebuild run for a few more minutes. They have not been tested during a write burst, so don't restart the database or load data in bulk until they finish.
+  cold.rows stands still while Postgres vacuums the collection; that is expected. After the pass, a VACUUM and an index rebuild run for a few more minutes. Those two have not been tested during a write burst and might make saves wait in one, so hold off on restarts and bulk loads until they finish.
 - Compare save and read times with the hour before. If they are worse than you can accept, undo.
-- A restart is safe at any point; the pass carries on where it stopped.
+- A restart loses nothing at any point; the pass carries on where it stopped.
 - Queries need no change. Server-Timing shows cold;desc="N blocks, M rows, P pieces" when a read opened cold rows.
 - When it finishes, /stats count must equal the count from step 1 plus rows created and minus rows deleted since.
 
