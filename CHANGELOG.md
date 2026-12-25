@@ -15,7 +15,7 @@ Pin a release tag (`ghcr.io/ezwrld/ezbase:1.17`) to control when you take upgrad
 
 ## v1.29 — 2026-12-24
 
-A read of old rows unpacks only the small pieces its rows are in, where 1.27 and 1.28 unpacked whole blocks of 4,096. Turning cold storage on or off held up no save over 500 ms under a heavy write burst (see Measured). Cold storage is still off until an instance's `cold.json` asks for it.
+A read of old rows unpacks only the small pieces its rows are in, where 1.27 and 1.28 unpacked whole blocks of 4,096. Packing rows and bringing them back held up no save over 500 ms under a heavy write burst (see Measured). Cold storage is still off until an instance's `cold.json` asks for it.
 
 ### Fixed
 - **Cold reads unpacked whole blocks.** 1.27 and 1.28 unzipped and parsed all 4,096 rows of every block that might hold a match, so reading one old row cost as much as reading 4,096. A block is now stored as pieces of about 64 rows, each compressed on its own against one 32 KB dictionary the block's pieces share. The block records which pieces hold each declared `equals` value, and each piece's range of `created`, `updated` and declared `orderedBy` values. A read unpacks the pieces its rows are in, starting with the ones that sort first, and stops when no other piece can change the page. A get by id unpacks one piece.
@@ -46,7 +46,7 @@ Saves while cold storage was turned on and off for the copy's 15.6M `market_quot
 | turning off | 1,706,926 | 0 | 244 ms |
 | turning on, from 2.9M rows already packed | 1,610,323 | 0 | 289 ms |
 
-The turning-on run lasted 39 minutes, 29 of them the burst. It started with 2.9M rows already packed so that Postgres's vacuum of the table fell inside the burst: packing ran for about 8 minutes, waited 13 for the vacuum, and ran again for 7 before the burst ended. It packed 778,240 more rows in all.
+The turning-on run lasted 39 minutes, 29 of them the burst. It started with 2.9M rows already packed so that Postgres's vacuum of the table fell inside the burst: packing ran for about 8 minutes, waited 13 for the vacuum, and ran again for 7 before the burst ended. It packed 778,240 more rows in all, and stopped before the VACUUM and index rebuild that follow a finished pass. Those last ran under load on an earlier 1.29 build, at the steady rate and not in the burst: no save over 500 ms, the slowest 174 ms. The turning-off run was also an earlier build, before bringing rows back paused for a vacuum.
 
 The slowest read of old rows took 1,239 ms while cold storage was being turned on and 532 ms while it was being turned off. With cold storage never on, the slowest took 1,569 ms under the same burst.
 
@@ -90,7 +90,7 @@ WATCH
   state goes to "archiving", then null when the pass is done. cold.rows rises as rows are packed.
   "waiting for index" means step 2 is not done. "paused: disk full" means free some disk.
   Packing is slow on purpose: 7.8M rows on a copy of Aura's data would take an estimated 4 to 5 hours.
-  cold.rows stands still while Postgres vacuums the collection; that is expected. After the pass, a VACUUM and an index rebuild run for a few more minutes.
+  cold.rows stands still while Postgres vacuums the collection; that is expected. After the pass, a VACUUM and an index rebuild run for a few more minutes. They have not been tested during a write burst, so don't restart the database or load data in bulk until they finish.
 - Compare save and read times with the hour before. If they are worse than you can accept, undo.
 - A restart is safe at any point; the pass carries on where it stopped.
 - Queries need no change. Server-Timing shows cold;desc="N blocks, M rows, P pieces" when a read opened cold rows.
