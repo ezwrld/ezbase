@@ -40,6 +40,8 @@ const DAY_MS = 86_400_000
 const BLOCK_ROWS = 4096
 const BLOCK_RAW_BYTES = 16 * 1024 * 1024
 const SELECT_ROWS = 512
+/** Rows a restore commits at a time, about 0.6 MB of WAL. */
+const THAW_ROWS = 256
 const TICK_MS = 30_000
 const PASS_EVERY_MS = 60 * 60_000
 const VACUUM_POLL_MS = 5_000
@@ -727,6 +729,8 @@ async function archiveBlock(
     }
     if (!lines.length) return { rows: 0, bytes: 0, raw: 0, consumed }
 
+    // A restore or save cut off by a crash can leave an older cold copy of a hot row.
+    await takeCold(tx, database, collection, lines.map((line) => line.id).filter((id) => mayBeCold(database, collection, id)), 'remove')
     const block = await writeBlock(tx, database, collection, lines, null)
     const deleted = await tx.unsafe(`DELETE FROM ${hot} WHERE id = ANY($1::text[])`, [lines.map((line) => line.id)])
     if (deleted.count !== lines.length) throw new Error(`archiving ${database}.${collection}: deleted ${deleted.count} of ${lines.length} rows`)
@@ -998,27 +1002,41 @@ async function hasColdTable(database: string, q: Tx | typeof sql = sql): Promise
 }
 
 /**
- * Brings one whole block back hot. A row that is already hot keeps its hot copy, which is the newer
- * one: every write lands hot. A block another transaction holds is waited for, not skipped, so
- * null means the collection has no blocks left.
+ * Brings one block back hot, a few rows per commit; the block goes with its last rows. Restored at
+ * once, a block wrote 9.4 MB of WAL in one statement, more than Postgres's WAL buffers hold, and under
+ * Aura's post-restart burst every save waited up to 1.5 s behind it. Until the block is gone its
+ * restored rows are both hot and cold, and read as their hot copy. A row that was hot before with
+ * other contents keeps them, the newer ones: every write lands hot. Returns null when no blocks are left.
  */
 async function thawBlock(database: string, collection: string): Promise<{ rows: number; conflicts: number } | null> {
-  return sql.begin(async (tx) => {
-    const [block] = await tx.unsafe<(BlockHead & { payload: Buffer })[]>(
-      `SELECT ${HEAD_COLUMNS}, payload FROM ${coldTable(database)} WHERE collection = $1 ORDER BY id LIMIT 1 FOR UPDATE`,
-      [collection]
-    )
-    if (!block) return null
-    const lines = openBlock(block)
-    const inserted = await tx.unsafe(
-      `INSERT INTO ${qualifiedTableName(database, collection)} (id, data, created_at, updated_at)
-       ${LINES_TO_ROWS} ON CONFLICT (id) DO NOTHING`,
-      lineParams(lines)
-    )
-    await tx.unsafe(`DELETE FROM ${coldTable(database)} WHERE id = $1`, [block.id])
-    await recordConflicts(tx, database, collection, lines.length - inserted.count)
-    return { rows: lines.length, conflicts: lines.length - inserted.count }
-  })
+  const hot = qualifiedTableName(database, collection)
+  const cold = coldTable(database)
+  let t0 = performance.now()
+  const [block] = await sql.unsafe<(BlockHead & { payload: Buffer })[]>(
+    `SELECT ${HEAD_COLUMNS}, payload FROM ${cold} WHERE collection = $1 ORDER BY id LIMIT 1`, [collection])
+  if (!block) return null
+  const lines = openBlock(block)
+  const [ids, , , updated] = lineParams(lines)
+  const [{ conflicts }] = await sql.unsafe<{ conflicts: number }[]>(
+    `SELECT count(*)::int AS conflicts FROM unnest($1::text[], $2::bigint[]) AS block(id, updated_at)
+     JOIN ${hot} AS hot ON hot.id = block.id AND hot.updated_at <> block.updated_at`, [ids, updated])
+  for (let start = 0; start < lines.length; start += THAW_ROWS) {
+    const unchanged = await sql.begin(async (tx) => {
+      // A save or delete of a cold row rewrites its block; what was read of it is then out of date.
+      const [held] = await tx.unsafe(`SELECT 1 FROM ${cold} WHERE id = $1 AND checksum = $2 FOR UPDATE`, [block.id, block.checksum])
+      if (!held) return false
+      await tx.unsafe(`INSERT INTO ${hot} (id, data, created_at, updated_at) ${LINES_TO_ROWS} ON CONFLICT (id) DO NOTHING`, lineParams(lines.slice(start, start + THAW_ROWS)))
+      if (start + THAW_ROWS >= lines.length) {
+        await tx.unsafe(`DELETE FROM ${cold} WHERE id = $1`, [block.id])
+        await recordConflicts(tx, database, collection, conflicts)
+      }
+      return true
+    })
+    if (!unchanged) return thawBlock(database, collection)
+    await rest(database, collection, t0)
+    t0 = performance.now()
+  }
+  return { rows: lines.length, conflicts }
 }
 
 // ── Reads ────────────────────────────────────────────────────────
@@ -2021,7 +2039,6 @@ async function thaw(database: string, collection: string) {
         activity.set(key, { state: 'paused: disk full', since: Date.now() })
         return
       }
-      const t0 = performance.now()
       const block = await thawBlock(database, collection)
       if (!block) {
         totals.delete(key)
@@ -2031,7 +2048,6 @@ async function thaw(database: string, collection: string) {
       moved += block.rows
       adjustTotals(database, collection, -1, -block.rows)
       activity.set(key, { state: 'restoring', since: activity.get(key)!.since })
-      await rest(database, collection, t0)
     }
   } finally {
     if (activity.get(key)?.state === 'restoring') activity.delete(key)

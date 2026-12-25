@@ -2,7 +2,7 @@ import type { Context } from 'hono'
 import { Hono } from 'hono'
 import { streamSSE } from 'hono/streaming'
 import { keepAlive } from './sse.js'
-import { sql, collectionExists, ensureCollection, qualifiedTable, clearDatabaseCaches } from './db.js'
+import { sql, collectionExists, ensureCollection, qualifiedTable, qualifiedTableName, clearDatabaseCaches } from './db.js'
 import { generateId } from './id.js'
 import {
   summarizePlan,
@@ -878,11 +878,12 @@ function collectionRoutes(getDatabase: (c: Context) => string) {
           RETURNING *
         `
     let rows: Record<string, unknown>[] = await update(sql)
-    // A cold row comes back hot, then takes the update, in one transaction.
+    // A cold row comes back hot, then takes the update, in one transaction. A restore may have brought
+    // it back since the first try, so the update runs whether or not a cold copy was found.
     if (rows.length === 0 && coldEnabled(database, collection) && mayBeCold(database, collection, id)) {
       rows = await sql.begin(async (trx) => {
-        const thawed = await takeCold(trx, database, collection, [id], 'thaw')
-        return thawed.length ? [...(await update(trx as unknown as typeof sql))] : []
+        await takeCold(trx, database, collection, [id], 'thaw')
+        return [...(await update(trx as unknown as typeof sql))]
       })
     }
 
@@ -976,22 +977,22 @@ function collectionRoutes(getDatabase: (c: Context) => string) {
       }
     }
 
-    const rows = await sql`
-      DELETE FROM ${table} WHERE id = ${id}
-      RETURNING id
-    `
+    let deleted = (await sql`DELETE FROM ${table} WHERE id = ${id}`).count
     // On a collection with cold rows a cold copy goes too: the row's own if it was cold, or one left
-    // behind next to the hot row.
+    // behind next to the hot row. The hot row is deleted again because a restore may have brought it
+    // back since; with the cold copy gone, none can.
     if (coldEnabled(database, collection) && mayBeCold(database, collection, id)) {
-      const cold = await sql.begin((trx) => takeCold(trx, database, collection, [id], 'remove'))
-      if (cold.length && !rows.length) rows.push({ id })
+      deleted += await sql.begin(async (trx) => {
+        const cold = await takeCold(trx, database, collection, [id], 'remove')
+        return cold.length + (await trx.unsafe(`DELETE FROM ${qualifiedTableName(database, collection)} WHERE id = $1`, [id])).count
+      })
     }
 
-    if (rows.length === 0) {
+    if (!deleted) {
       return c.json({ error: 'Document not found' }, 404)
     }
 
-    await publishChange({ type: 'removed', id: rows[0].id as string, collection, database })
+    await publishChange({ type: 'removed', id, collection, database })
     return c.json({ success: true })
   })
 

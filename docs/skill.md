@@ -348,8 +348,10 @@ realtime. Cold reads are slower; hot reads and writes are not.
   `afterDays` ago. It applies to that collection in every database.
 - Packing a collection needs a declared `{ "orderedBy": "created" }` index
   (`GET /api/cold` shows `waiting for index` until it exists).
-- Rows move a few thousand at a time, each block in one transaction (insert
-  the block, delete the hot rows), so a crash loses or duplicates nothing.
+- Rows are packed a few thousand at a time, each block in one transaction
+  (insert the block, delete the hot rows). Bringing them back commits 256 rows
+  at a time and deletes the block with its last rows. A crash in either
+  direction loses nothing, and reads never show a row twice.
   A pass runs once a week of rows is due, and packs them sorted by the
   collection's most-declared `equals` field, so one game's rows share a few
   blocks.
