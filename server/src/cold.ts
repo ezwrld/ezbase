@@ -1043,7 +1043,7 @@ async function thawBlock(database: string, collection: string): Promise<{ rows: 
       return true
     })
     if (!unchanged) return thawBlock(database, collection)
-    await rest(database, collection, t0)
+    await rest(database, collection, t0, 9)
     t0 = performance.now()
   }
   return { rows: lines.length, conflicts }
@@ -1854,13 +1854,13 @@ async function collectionTables(): Promise<{ database: string; collection: strin
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
 
 /**
- * Follows every block moved in or out of cold storage: nine tenths of the time idle, and idle for as
- * long as Postgres vacuums the collection or its blocks. Moving a block dirties many pages, and the
+ * Follows every block moved in or out of cold storage: idle for `times` as long as the block took, and
+ * for as long as Postgres vacuums the collection or its blocks. Moving a block dirties many pages, and the
  * WAL it writes brings checkpoints closer. A vacuum on top of that filled the disk's queue under
  * Aura's post-restart burst, and saves waited up to 1.9 s for their WAL.
  */
-async function rest(database: string, collection: string, t0: number) {
-  await sleep(Math.max(20, 9 * (performance.now() - t0)))
+async function rest(database: string, collection: string, t0: number, times: number) {
+  await sleep(Math.max(20, times * (performance.now() - t0)))
   while (await vacuuming(database, collection)) await sleep(VACUUM_POLL_MS)
 }
 
@@ -1939,7 +1939,7 @@ async function archive(database: string, collection: string, afterDays: number) 
           const t = totals.get(key) ?? { blocks: 0, rows: 0, bytes: 0, rawBytes: 0 }
           totals.set(key, { blocks: t.blocks + 1, rows: t.rows + block.rows, bytes: t.bytes + block.bytes, rawBytes: t.rawBytes + block.raw })
         }
-        await rest(database, collection, t0)
+        await rest(database, collection, t0, 29)
       }
       if (filled.count < WINDOW_ROWS) break
       after = { created: String(last.created_at), id: last.id }
@@ -2033,7 +2033,7 @@ async function rekey(database: string, collection: string) {
         if (!block) return
         await writeBlock(tx, database, collection, openBlock(block).map(splitLine), id)
       }))
-      await rest(database, collection, t0)
+      await rest(database, collection, t0, 9)
     }
   } finally {
     activity.delete(key)
