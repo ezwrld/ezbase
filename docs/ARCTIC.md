@@ -66,6 +66,13 @@ A backup fetches every row that is away and writes it as an ordinary document, s
 | Replayed production reads of recent rows | 3.9 / 60 | 4.1 / 61 | 4.3 / 65 | 0 |
 | All rows of one hour, across every group | 43 / 77 | 53 / 82 | 771 / 1,092 | 287, 4,374 |
 
+| 8 minutes at the busiest recorded write rate | Saves | Over 500 ms | p99 | Slowest |
+|---|---|---|---|---|
+| Nothing moving, two runs | 429,815 each | 0 | 5.8, 5.7 ms | 55, 77 ms |
+| All 1,919 blocks moving out during minutes 3 and 4 | 429,813 | 0 | 6.2 ms | 80 ms |
+
+While the blocks moved, lists of 10,000 recent rows took 100 ms, against 67 and 63 ms (21 reads per run).
+
 The filter in memory took 23.6 MB for 7.9 million rows and 0.3 s to build at boot. Packing rows into blocks frees space inside the hot table's file for new rows; the file itself keeps its size, as in 1.29.
 
 ## Before release
