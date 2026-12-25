@@ -13,6 +13,42 @@ Pin a release tag (`ghcr.io/ezwrld/ezbase:1.17`) to control when you take upgrad
 
 ---
 
+## v1.32 — 2026-12-25
+
+A read of a packed row, a packing pass or its vacuum no longer waits forever for a database connection. This only affects projects that use cold storage (`cold.json`).
+
+### Fixed
+- **A request for packed rows could hang for a minute and then fail with a 502, and packing could stop until a restart.** Reading packed rows, running a packing pass and vacuuming after it each take one of ezbase's 50 connections to Postgres for themselves, and wait in line when all 50 are busy. Each connection is replaced after 30 to 60 minutes. When one was replaced while such a request was first in line, the Postgres driver (postgres.js) took the request off the line and forgot it. A read got no answer until the 60-second limit. A packing pass has no such limit: it waited until the container was restarted, and no collection was packed in the meantime. Nothing was logged and no data was lost. It takes all 50 connections busy at the moment one is replaced, so it was rare. Now the request keeps its place and gets the new connection.
+- When Postgres refused or dropped connections while such requests were waiting, some were also forgotten, and a connection that had died could be handed to the next one in line. Requests now either get a working connection or fail with an error.
+- Both fixes are in the driver patch in `server/patches/`, next to the one from 1.31.
+
+### Measured
+1.31 and 1.32 in containers of 1 GiB on one Mac, over HTTP. The pool was cut from 50 connections to 4, each replaced after a second instead of 30 to 60 minutes, so that what is rare happens all the time.
+
+| Three runs of each | 1.31 | 1.32 |
+|---|---|---|
+| 40 clients reading packed rows for 35 s, 10 reading other rows, a packing pass in the middle: clients left without an answer | 39, 40 and 40 | 0, 0 and 0 |
+| Packing passes one after another for a minute, under slower queries | stuck for good in 1 run of 3 | 22 passes, none stuck |
+
+### Upgrade considerations
+- None. Data, API, SDK and config files are unchanged, and going back to 1.31 needs nothing either.
+- Without `cold.json`, and with no rows still packed, nothing changes.
+
+### Agent prompt
+```
+Update this project to ezbase 1.32 (image ghcr.io/ezwrld/ezbase:1.32). GET {ezbase}/api/health must report "1.32". The SDK is unchanged; nothing to change in the app, indexes.json, cold.json or rules.json.
+
+This release only matters if the project uses cold storage (a cold.json on the instance). What you could have noticed before: now and then a request that reads packed rows failed with a 502 after 60 seconds, or packing stopped and did not start again until the container was restarted.
+
+To see whether packing is stuck, run this twice, a few minutes apart, before the update:
+curl -s {ezbase}/api/cold -H "Authorization: Bearer <admin key>"
+Every collection in cold.json is checked about once an hour, and "lastPass" is the time (in milliseconds) its last check finished, or null if none has since the container started. Packing is stuck if the container has been up for hours, no collection's "lastPass" is from the last two hours, and the "hot" and "cold" row counts are the same in both answers.
+
+The update restarts the container, and packing starts again by itself about a minute later. Run the same command an hour or two after the update: every collection should have a "lastPass" from after the update, unless its "state" says it is waiting for an index or a long pass is still moving rows.
+```
+
+---
+
 ## v1.31 — 2026-12-25
 
 A slow query no longer holds up unrelated requests. While all 50 database connections are busy, a new query waits for the first one that comes free. Before, it could be tied to one particular slow query and wait for that to finish.
