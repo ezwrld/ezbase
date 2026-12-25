@@ -2,7 +2,7 @@ import type { Context } from 'hono'
 import { Hono } from 'hono'
 import { streamSSE } from 'hono/streaming'
 import { keepAlive } from './sse.js'
-import { sql, collectionExists, ensureCollection, qualifiedTable, qualifiedTableName, clearDatabaseCaches } from './db.js'
+import { sql, collectionExists, ensureCollection, qualifiedTable, qualifiedTableName, schemaName, clearDatabaseCaches } from './db.js'
 import { generateId } from './id.js'
 import {
   summarizePlan,
@@ -24,17 +24,24 @@ import { collectionIndexes, declaredIndexStatus, recordUnserved, suggestedIndexe
 import { analyzeShapes } from './shapes.js'
 import { hasExplicitCollectionRule } from './rules.js'
 import type { AppliedFilter } from './rules.js'
+import { destinationInfo, parseDestination, removeDestination, samePlace, saveDestination } from './arctic.js'
 import {
+  abandonArctic,
+  arcticInUse,
   coldEnabled,
   coldOverview,
   coldQuery,
   coldScopes,
   coldStatus,
+  coldTransaction,
   deleteColdWhere,
   forgetDatabase,
   getColdFile,
+  kick,
   mayBeCold,
   readDoc,
+  recall,
+  settleSoon,
   takeCold,
   writeColdCollection,
   writeColdFile,
@@ -176,7 +183,8 @@ async function explainInto(c: Context, exec: (query: string, params: unknown[]) 
 /** Headers for a read that went through cold storage: total database time, and what cold blocks it read. */
 function reportCold(c: Context, target: QueryTarget, ms: number, cold: ColdInfo) {
   c.header('X-Ezbase-Index', target.index)
-  c.header('Server-Timing', `db;dur=${ms.toFixed(1)}, cold;dur=${cold.ms.toFixed(1)};desc="${cold.blocks} blocks, ${cold.rows} rows, ${cold.pieces} pieces"`)
+  const arctic = cold.fetched?.requests ? `, arctic;desc="${cold.fetched.requests} requests, ${cold.fetched.bytes} bytes"` : ''
+  c.header('Server-Timing', `db;dur=${ms.toFixed(1)}, cold;dur=${cold.ms.toFixed(1)};desc="${cold.blocks} blocks, ${cold.rows} rows, ${cold.pieces} pieces"${arctic}`)
   recordUnserved(target.database, target.collection, target.unserved, ms)
 }
 
@@ -532,10 +540,11 @@ function collectionRoutes(getDatabase: (c: Context) => string) {
     if (!coldEnabled(database, collection)) return c.json({ count: rows[0].count, size: Number(rows[0].size) })
     const status = await coldStatus(database, collection)
     return c.json({
-      count: rows[0].count + status.cold.rows,
+      count: rows[0].count + status.cold.rows + (status.arctic?.rows ?? 0),
       size: Number(rows[0].size),
       hot: { rows: rows[0].count, bytes: status.hot.bytes },
       cold: { rows: status.cold.rows, bytes: status.cold.bytes, rawBytes: status.cold.rawBytes, blocks: status.cold.blocks },
+      arctic: status.arctic,
       afterDays: status.afterDays,
       state: status.state,
       writable: getColdFile().writable,
@@ -814,11 +823,16 @@ function collectionRoutes(getDatabase: (c: Context) => string) {
     // A new row on a collection with cold rows may replace a cold one. The hot row commits first, so
     // a restore to hot that holds the block finds it and keeps it instead of waiting on it, and the
     // cold copy goes after; reads in between already return the hot copy. Updates of hot rows, most
-    // writes, cost nothing extra.
+    // writes, cost nothing extra. A copy at the destination is settled later: saves never wait for it.
     let rows = await upsert(sql)
     if (rows[0].is_new && coldEnabled(database, collection) && mayBeCold(database, collection, id)) {
-      const [cold] = await sql.begin((trx) => takeCold(trx, database, collection, [id], 'remove'))
-      if (cold) rows = await sql`UPDATE ${table} SET created_at = ${cold.created_at} WHERE id = ${id} RETURNING *, false AS is_new`
+      const [cold] = await sql.begin((trx) => takeCold(trx, database, collection, [id], 'replace'))
+      if (cold?.created_at !== undefined) {
+        rows = await sql`UPDATE ${table} SET created_at = ${cold.created_at} WHERE id = ${id} RETURNING *, false AS is_new`
+      } else if (cold) {
+        rows[0].is_new = false
+        settleSoon()
+      }
     }
 
     const doc = formatDoc(rows[0])
@@ -880,7 +894,9 @@ function collectionRoutes(getDatabase: (c: Context) => string) {
     let rows: Record<string, unknown>[] = await update(sql)
     // A cold row comes back hot, then takes the update, in one transaction. A restore may have brought
     // it back since the first try, so the update runs whether or not a cold copy was found.
-    if (rows.length === 0 && coldEnabled(database, collection) && mayBeCold(database, collection, id)) {
+    // An arctic row is fetched back first; if its block moved in between, the second round finds it.
+    for (let round = 0; round < 2 && rows.length === 0 && coldEnabled(database, collection) && mayBeCold(database, collection, id); round++) {
+      await recall(database, collection, [id])
       rows = await sql.begin(async (trx) => {
         await takeCold(trx, database, collection, [id], 'thaw')
         return [...(await update(trx as unknown as typeof sql))]
@@ -935,7 +951,7 @@ function collectionRoutes(getDatabase: (c: Context) => string) {
     const scopes = coldScopes(database, collection, wheres, undefined, subqueries)
     let deleted: number
     if (scopes.length) {
-      deleted = await sql.begin(async (tx) => {
+      deleted = await coldTransaction(async (tx) => {
         const cold = await deleteColdWhere(tx, database, collection, scopes, (sources, params) => {
           const { query, params: own } = prepareDelete(database, collection, wheres, subqueries, sources)
           params.push(...own)
@@ -1039,7 +1055,7 @@ adminRoutes.get('/cold', async (c) => {
   const role = c.get('role') || 'anonymous'
   if (role !== 'admin') return c.json({ error: role === 'anonymous' ? 'Unauthorized' : 'Forbidden' }, role === 'anonymous' ? 401 : 403)
   const { file, present, writable } = getColdFile()
-  return c.json({ file: present ? file : null, writable, collections: await coldOverview() })
+  return c.json({ file: present ? file : null, writable, destination: destinationInfo(), collections: await coldOverview() })
 })
 
 // Replace cold.json; { "collections": {} } brings every cold row back hot
@@ -1059,14 +1075,38 @@ adminRoutes.put('/cold', async (c) => {
 adminRoutes.put('/cold/collections/:collection', async (c) => {
   const role = c.get('role') || 'anonymous'
   if (role !== 'admin') return c.json({ error: role === 'anonymous' ? 'Unauthorized' : 'Forbidden' }, role === 'anonymous' ? 401 : 403)
-  const body = await c.req.json().catch(() => null) as { afterDays?: unknown } | null
+  const body = await c.req.json().catch(() => null) as { afterDays?: unknown; arcticAfterDays?: unknown } | null
   if (!body || !('afterDays' in body)) return c.json({ error: 'Body must be { "afterDays": n } or { "afterDays": null }' }, 400)
   try {
-    return c.json(writeColdCollection(c.req.param('collection'), body.afterDays as number | null))
+    return c.json(writeColdCollection(c.req.param('collection'), body.afterDays as number | null, body.arcticAfterDays as number | undefined))
   } catch (error) {
     const message = error instanceof Error ? error.message : 'Write failed'
     return c.json({ error: message }, /read-only/.test(message) ? 409 : 400)
   }
+})
+
+// Where arctic rows go: { endpoint, bucket, region?, accessKeyId, secretAccessKey }. Kept in the database; the keys are never returned
+adminRoutes.put('/cold/destination', async (c) => {
+  const role = c.get('role') || 'anonymous'
+  if (role !== 'admin') return c.json({ error: role === 'anonymous' ? 'Unauthorized' : 'Forbidden' }, role === 'anonymous' ? 401 : 403)
+  let next: ReturnType<typeof parseDestination>
+  try {
+    next = parseDestination(await c.req.json().catch(() => null))
+  } catch (error) {
+    return c.json({ error: error instanceof Error ? error.message : 'Invalid destination' }, 400)
+  }
+  if (!samePlace(next) && (await arcticInUse())) return c.json({ error: 'Rows are at the current destination; bring them back before changing it' }, 409)
+  await saveDestination(next)
+  kick()
+  return c.json(destinationInfo())
+})
+
+adminRoutes.delete('/cold/destination', async (c) => {
+  const role = c.get('role') || 'anonymous'
+  if (role !== 'admin') return c.json({ error: role === 'anonymous' ? 'Unauthorized' : 'Forbidden' }, role === 'anonymous' ? 401 : 403)
+  if (await arcticInUse()) return c.json({ error: 'Rows are at the destination; bring them back before removing it' }, 409)
+  await removeDestination()
+  return c.json({ success: true })
 })
 
 adminRoutes.get('/databases', async (c) => {
@@ -1096,8 +1136,10 @@ adminRoutes.delete('/db/:database', async (c) => {
     return c.json({ error: 'Cannot delete the default database' }, 400)
   }
 
-  const schema = sql(`db_${database}`)
-  await sql`DROP SCHEMA IF EXISTS ${schema} CASCADE`
+  await sql.begin(async (tx) => {
+    await abandonArctic(tx, database)
+    await tx.unsafe(`DROP SCHEMA IF EXISTS ${schemaName(database)} CASCADE`)
+  })
   clearDatabaseCaches(database)
   forgetDatabase(database)
 

@@ -6,7 +6,8 @@ import {
   packLines, pieceAt, pieceCanHold, pieceRank, pieceStart, rowRank, rowTest, splitLine, timeValue, wholeBlock,
   type Bound, type Directory, type Line, type Range, type Order as ColdOrder,
 } from './coldblocks.js'
-import { jsonPath, qualifiedTableName, schemaName, sql, validateCollectionName, validateDatabaseName } from './db.js'
+import { BlockFilter, deleteObject, destinationSet, DestinationUnreachable, getObject, getRange, loadDestination, PRINT, putObject } from './arctic.js'
+import { connect, jsonPath, qualifiedTableName, schemaName, sql, validateCollectionName, validateDatabaseName } from './db.js'
 import { getDeclaredIndexes } from './indexes.js'
 import { isSubquery, parseSubquery, type SubqueryAccess, type WhereClause } from './query.js'
 import type { AppliedFilter } from './rules.js'
@@ -31,7 +32,8 @@ import type { AppliedFilter } from './rules.js'
  * brought back hot.
  */
 
-export type ColdFile = { collections: Record<string, { afterDays: number }> }
+export type ColdEntry = { afterDays: number; arcticAfterDays?: number }
+export type ColdFile = { collections: Record<string, ColdEntry> }
 type Tx = postgres.TransactionSql<{}>
 
 const COLD_PATH = '/data/cold.json'
@@ -54,6 +56,8 @@ const REINDEX_FRACTION = 0.1
 // instead of one block per hour of its life (Aura's quotes: p95 3 blocks per game, was 71).
 const WINDOW_ROWS = 1 << 20
 const BATCH_MS = 7 * DAY_MS
+const SETTLE_ROWS = 500
+const UNREACHABLE = 'destination unreachable'
 const FIELD_RE = /^[a-zA-Z_][a-zA-Z0-9_]*$/
 const FEW_VALUES = 64
 // Unpacked pieces kept for reads that come in bursts: one Aura page reads ~1,000 documents by id from a few blocks.
@@ -62,6 +66,8 @@ const CACHE_BYTES = 64 * 1024 * 1024
 const HEADS_AT_ONCE = 32
 // A read that unpacks more pieces than this at once is a sweep; caching it would push out what other reads use.
 const CACHED_PIECES = 32
+/** Arctic pieces a page fetches at least per round. */
+const ARCTIC_PIECES = 16
 // The longest page put together from hot and cold rows here instead of in Postgres.
 const MERGED_ROWS = 10_000
 
@@ -70,11 +76,13 @@ let present = false
 
 type Totals = { blocks: number; rows: number; bytes: number; rawBytes: number }
 const totals = new Map<string, Totals>()
+/** The part of `totals` whose packed rows are at the destination. `bytes` is what they still cost here. */
+const arcticTotals = new Map<string, Totals & { objectBytes: number }>()
 type Conflicts = { rows: number; last: number | null }
 const conflicts = new Map<string, Conflicts>()
 const declaredSince = new Map<string, number>()
 const lastPass = new Map<string, number>()
-type Activity = { state: 'archiving' | 'restoring' | 'rekeying' | 'waiting for index' | 'paused: disk full'; since: number }
+type Activity = { state: 'archiving' | 'restoring' | 'rekeying' | 'moving to arctic' | 'bringing back from arctic' | 'waiting for index' | 'waiting for destination' | 'destination unreachable' | 'paused: disk full'; since: number }
 const activity = new Map<string, Activity>()
 let chain: Promise<void> = Promise.resolve()
 
@@ -82,6 +90,11 @@ const keyOf = (database: string, collection: string) => `${database}/${collectio
 
 function coldTable(database: string): string {
   return `${schemaName(database)}."_ezbase_cold"`
+}
+
+/** Blocks whose packed rows are at the destination. It inherits the block table, so a lookup there sees both. */
+function arcticTable(database: string): string {
+  return `${schemaName(database)}."_ezbase_arctic"`
 }
 
 // ── cold.json ────────────────────────────────────────────────────
@@ -95,9 +108,13 @@ export function validateCold(value: unknown): string | null {
     const err = validateCollectionName(name)
     if (err) return `${name}: ${err}`
     if (typeof entry !== 'object' || entry === null || Array.isArray(entry)) return `${name}: needs { "afterDays": n }`
-    if (Object.keys(entry).some((key) => key !== 'afterDays')) return `${name}: only takes "afterDays"`
+    if (Object.keys(entry).some((key) => key !== 'afterDays' && key !== 'arcticAfterDays')) return `${name}: only takes "afterDays" and "arcticAfterDays"`
     const days = (entry as { afterDays: unknown }).afterDays
     if (!Number.isInteger(days) || (days as number) < 1) return `${name}: "afterDays" must be a whole number of days, at least 1`
+    const { arcticAfterDays } = entry as ColdEntry
+    if (arcticAfterDays !== undefined && (!Number.isInteger(arcticAfterDays) || arcticAfterDays < (days as number))) {
+      return `${name}: "arcticAfterDays" must be a whole number of days, at least "afterDays"`
+    }
   }
   return null
 }
@@ -149,12 +166,16 @@ export function writeColdFile(next: ColdFile): ColdFile {
   return file
 }
 
-export function writeColdCollection(collection: string, afterDays: number | null): ColdFile {
+/** One collection's entry. An `arcticAfterDays` that isn't given stays as it is; null takes it out. */
+export function writeColdCollection(collection: string, afterDays: number | null, arcticAfterDays?: number | null): ColdFile {
   const err = validateCollectionName(collection)
   if (err) throw new Error(err)
   const collections = { ...file.collections }
   if (afterDays === null) delete collections[collection]
-  else collections[collection] = { afterDays }
+  else {
+    const arctic = arcticAfterDays === undefined ? collections[collection]?.arcticAfterDays : arcticAfterDays
+    collections[collection] = { afterDays, ...(typeof arctic === 'number' && { arcticAfterDays: arctic }) }
+  }
   return writeColdFile({ collections })
 }
 
@@ -179,22 +200,30 @@ async function coldDatabases(): Promise<string[]> {
 
 async function refreshTotals() {
   const next = new Map<string, Totals>()
+  const nextArctic = new Map<string, Totals & { objectBytes: number }>()
   const nextConflicts = new Map<string, Conflicts>()
   for (const database of await coldDatabases()) {
+    const arctic = arcticDatabases.has(database)
     // Bytes are what a block costs on disk: payload, id and key lists, and its share of the GIN indexes by rows.
-    const rows = await sql.unsafe<{ collection: string; blocks: string; rows: string; bytes: string; raw: string; share: string }[]>(
-      `SELECT collection, count(*) AS blocks, sum(rows) AS rows, sum(raw_bytes) AS raw,
+    const rows = await sql.unsafe<{ collection: string; away: boolean; blocks: string; rows: string; bytes: string; raw: string; share: string; objects: string | null }[]>(
+      `SELECT collection, ${arctic ? 'object IS NOT NULL' : 'false'} AS away, count(*) AS blocks, sum(rows) AS rows, sum(raw_bytes) AS raw,
               sum(pg_column_size(payload) + pg_column_size(ids) + pg_column_size(keys) + pg_column_size(bounds)
-                + coalesce(pg_column_size(masks), 0) + coalesce(pg_column_size(pieces), 0)) AS bytes,
-              pg_indexes_size(${`'${coldTable(database).replace(/'/g, "''")}'`}::regclass) * sum(rows) / greatest(sum(sum(rows)) OVER (), 1) AS share
-       FROM ${coldTable(database)} GROUP BY collection`
+                + coalesce(pg_column_size(masks), 0) + coalesce(pg_column_size(pieces), 0)
+                ${arctic ? '+ coalesce(pg_column_size(prints), 0) + coalesce(pg_column_size(removed), 0)' : ''}) AS bytes,
+              ${arctic ? "sum((pieces->'ends'->>-1)::bigint) FILTER (WHERE object IS NOT NULL)" : 'NULL'} AS objects,
+              pg_indexes_size(tableoid) * sum(rows) / greatest(sum(sum(rows)) OVER (PARTITION BY tableoid), 1) AS share
+       FROM ${coldTable(database)} GROUP BY collection, away, tableoid`
     )
     for (const row of rows) {
-      next.set(keyOf(database, row.collection), {
-        blocks: Number(row.blocks),
-        rows: Number(row.rows),
-        bytes: Math.round(Number(row.bytes) + Number(row.share)),
-        rawBytes: Number(row.raw),
+      const key = keyOf(database, row.collection)
+      const part = { blocks: Number(row.blocks), rows: Number(row.rows), bytes: Math.round(Number(row.bytes) + Number(row.share)), rawBytes: Number(row.raw) }
+      if (row.away) nextArctic.set(key, { ...part, objectBytes: Number(row.objects) })
+      const other = next.get(key) ?? { blocks: 0, rows: 0, bytes: 0, rawBytes: 0 }
+      next.set(key, {
+        blocks: other.blocks + part.blocks,
+        rows: other.rows + part.rows,
+        bytes: other.bytes + part.bytes,
+        rawBytes: other.rawBytes + part.rawBytes,
       })
     }
     const [log] = await sql<{ exists: boolean }[]>`SELECT to_regclass(${conflictTable(database)}) IS NOT NULL AS exists`
@@ -209,13 +238,16 @@ async function refreshTotals() {
   for (const [key, value] of totals) if (value.blocks > 0 && !next.has(key) && activity.has(key)) next.set(key, value)
   totals.clear()
   for (const [key, value] of next) totals.set(key, value)
+  arcticTotals.clear()
+  for (const [key, value] of nextArctic) arcticTotals.set(key, value)
 }
 
 export function forgetDatabase(database: string) {
   for (const key of [...totals.keys()]) if (key.startsWith(`${database}/`)) totals.delete(key)
-  for (const filters of [keyFilters, idFilters]) for (const key of [...filters.keys()]) if (key.startsWith(`${database}/`)) filters.delete(key)
+  for (const filters of [keyFilters, idFilters, arcticFilters, arcticTotals]) for (const key of [...filters.keys()]) if (key.startsWith(`${database}/`)) filters.delete(key)
   ensuredTables.delete(database)
   existingTables.delete(database)
+  arcticDatabases.delete(database)
 }
 
 const ensuredTables = new Set<string>()
@@ -278,6 +310,36 @@ async function createColdTable(database: string) {
   await sql.unsafe(`ALTER TABLE ${table} ALTER COLUMN payload SET STORAGE EXTERNAL, ALTER COLUMN ids SET STORAGE EXTERNAL`)
 }
 
+/** Databases with an arctic table; the others' block tables have none of its columns. */
+const arcticDatabases = new Set<string>()
+
+/**
+ * Creates the arctic table at a database's first move. Moving a block to a table of its own, rather
+ * than emptying its payload in place, lets the block table shrink: in place, every block's key list
+ * would stay behind in the file between the freed payloads. ALTER TABLE waits for running reads and
+ * holds up new ones behind it, so it gives up after a second and the next pass tries again.
+ */
+async function ensureArcticTable(database: string) {
+  if (arcticDatabases.has(database)) return
+  const cold = coldTable(database)
+  await sql.begin(async (tx) => {
+    await tx.unsafe(`SET LOCAL lock_timeout = '1s'`)
+    await tx.unsafe(`ALTER TABLE ${cold} ADD COLUMN IF NOT EXISTS object TEXT, ADD COLUMN IF NOT EXISTS prints BYTEA, ADD COLUMN IF NOT EXISTS removed TEXT[]`)
+    await tx.unsafe(`CREATE TABLE IF NOT EXISTS ${arcticTable(database)} (PRIMARY KEY (id)) INHERITS (${cold})`)
+    await tx.unsafe(`ALTER TABLE ${arcticTable(database)} ALTER COLUMN prints SET STORAGE EXTERNAL`)
+    await tx.unsafe(`CREATE INDEX IF NOT EXISTS "_ezbase_arctic_keys" ON ${arcticTable(database)} USING gin (keys) WITH (fastupdate = off)`)
+    await tx.unsafe(`CREATE INDEX IF NOT EXISTS "_ezbase_arctic_collection" ON ${arcticTable(database)} (collection, created_max)`)
+    await tx.unsafe(`CREATE TABLE IF NOT EXISTS ${OBJECTS} (object TEXT PRIMARY KEY, since TIMESTAMPTZ NOT NULL DEFAULT now())`)
+    await tx.unsafe(`CREATE TABLE IF NOT EXISTS ${UNSETTLED} (database TEXT, collection TEXT, id TEXT, PRIMARY KEY (database, collection, id))`)
+  })
+  arcticDatabases.add(database)
+}
+
+/** Objects no block points at: written by a move that has not committed, or left by a block that came back or emptied. */
+const OBJECTS = 'public._ezbase_arctic_objects'
+/** Rows saved hot over an arctic copy, whose `created` is still at the destination. */
+const UNSETTLED = 'public._ezbase_arctic_unsettled'
+
 /** Rows a restore found both hot and cold, per collection: the hot copy was kept. Survives restarts and recreated containers. */
 const conflictTable = (database: string) => `${schemaName(database)}."_ezbase_cold_conflicts"`
 
@@ -299,8 +361,12 @@ function parseLine(line: string): ColdRow {
   return { id, data, created_at: created, updated_at: updated }
 }
 
-type BlockHead = { id: string; rows: number; checksum: string; pieces: Directory | null; bytes: number | null }
-const HEAD_COLUMNS = `id, rows, checksum, pieces, CASE WHEN pieces IS NULL THEN octet_length(payload) END AS bytes`
+type BlockHead = { id: string; rows: number; checksum: string; pieces: Directory | null; bytes: number | null; object?: string | null; removed?: string[] | null }
+
+function headColumns(database: string): string {
+  const columns = `id, rows, checksum, pieces, CASE WHEN pieces IS NULL THEN octet_length(payload) END AS bytes`
+  return arcticDatabases.has(database) ? `${columns}, object, removed` : columns
+}
 
 /** Where a block's pieces lie. A block from 1.27 or 1.28 has no directory and is read as one piece. */
 const directory = (head: BlockHead): Directory => head.pieces ?? wholeBlock(head.rows, head.bytes!)
@@ -331,6 +397,63 @@ function remember(key: string, value: Buffer | string[]) {
 }
 
 type WantedPiece = { head: BlockHead; piece: number }
+type Piece = { head: BlockHead; at: number; end: number; bytes?: Uint8Array | null }
+
+/** Requests and bytes each transaction on the arctic pool has asked the destination for. */
+const fetches = new WeakMap<object, { requests: number; bytes: number }>()
+
+/** A read on the main pool met an arctic block: it starts over on the arctic pool. */
+class NeedsDestination extends Error {}
+
+// A gap this small costs less to read than another request.
+const JOIN_BYTES = 64 * 1024
+const REQUESTS_AT_ONCE = 32
+
+function joined(ranges: Piece[]): Piece[] {
+  const byHead = new Map<BlockHead, Piece[]>()
+  for (const range of ranges) byHead.set(range.head, [...(byHead.get(range.head) ?? []), range])
+  return [...byHead.values()].flatMap((own) => {
+    const out: Piece[] = []
+    for (const range of own.sort((a, b) => a.at - b.at)) {
+      const last = out[out.length - 1]
+      if (last && range.at - last.end <= JOIN_BYTES) last.end = Math.max(last.end, range.end)
+      else out.push({ ...range })
+    }
+    return out
+  })
+}
+
+/** Fills in each range's bytes from the block table or the destination. */
+async function fetchRanges(tx: Tx, database: string, ranges: Piece[]): Promise<Piece[]> {
+  const here = ranges.filter((r) => !r.head.object)
+  const away = joined(ranges.filter((r) => r.head.object))
+  const count = fetches.get(tx)
+  if (away.length && !count) throw new NeedsDestination()
+  if (here.length) {
+    const rows = await tx.unsafe<{ bytes: Buffer | null }[]>(
+      `SELECT (SELECT substring(payload FROM w.at + 1 FOR w.len) FROM ONLY ${coldTable(database)} WHERE id = w.id) AS bytes
+       FROM unnest($1::bigint[], $2::int[], $3::int[]) AS w(id, at, len)`,
+      [here.map((r) => r.head.id), here.map((r) => r.at), here.map((r) => r.end - r.at)] as any[],
+      { prepare: true }
+    )
+    here.forEach((range, i) => (range.bytes = rows[i].bytes))
+  }
+  for (let i = 0; i < away.length; i += REQUESTS_AT_ONCE) {
+    await Promise.all(away.slice(i, i + REQUESTS_AT_ONCE).map(async (range) => {
+      count!.requests++
+      count!.bytes += range.end - range.at
+      range.bytes = await getRange(range.head.object!, range.at, range.end)
+    }))
+  }
+  return [...here, ...away]
+}
+
+/** Lines of a piece without the rows an arctic block has lost since it was written. */
+function stillThere(head: BlockHead, lines: string[]): string[] {
+  if (!head.removed?.length) return lines
+  const removed = new Set(head.removed)
+  return lines.filter((line) => !removed.has(lineId(line)))
+}
 
 /**
  * The lines of each wanted piece, fetching only the bytes not already unpacked, in the caller's
@@ -340,7 +463,7 @@ type WantedPiece = { head: BlockHead; piece: number }
 async function openPieces(tx: Tx, database: string, wanted: WantedPiece[], keep: boolean): Promise<string[][]> {
   const pieces = wanted.map(({ head, piece }) => cached(cacheKey(database, head, piece)) as string[] | undefined)
   const dictionaries = new Map<BlockHead, Buffer>()
-  const ranges: { head: BlockHead; at: number; end: number }[] = []
+  const ranges: Piece[] = []
   const want = (head: BlockHead, at: number, end: number) => {
     const last = ranges[ranges.length - 1]
     if (last?.head === head && last.end === at) last.end = end
@@ -358,19 +481,14 @@ async function openPieces(tx: Tx, database: string, wanted: WantedPiece[], keep:
     asked.add(head)
     want(head, pieceStart(dir, piece), dir.ends[piece])
   })
-  if (!ranges.length) return pieces as string[][]
+  const present = () => pieces.map((lines, i) => stillThere(wanted[i].head, lines!))
+  if (!ranges.length) return present()
 
-  const fetched = await tx.unsafe<{ bytes: Buffer | null }[]>(
-    `SELECT (SELECT substring(payload FROM w.at + 1 FOR w.len) FROM ${coldTable(database)} WHERE id = w.id) AS bytes
-     FROM unnest($1::bigint[], $2::int[], $3::int[]) AS w(id, at, len)`,
-    [ranges.map((r) => r.head.id), ranges.map((r) => r.at), ranges.map((r) => r.end - r.at)] as any[],
-    { prepare: true }
-  )
+  const fetched = await fetchRanges(tx, database, ranges)
   const bytesOf = (head: BlockHead, at: number, end: number) => {
-    const i = ranges.findIndex((r) => r.head === head && r.at <= at && r.end >= end)
-    const bytes = fetched[i].bytes
-    if (!bytes) throw new Error(`cold block ${head.id} disappeared inside a snapshot`)
-    return bytes.subarray(at - ranges[i].at, end - ranges[i].at)
+    const range = fetched.find((r) => r.head === head && r.at <= at && r.end >= end)
+    if (!range?.bytes) throw new Error(`cold block ${head.id} disappeared inside a snapshot`)
+    return Buffer.from(range.bytes.buffer, range.bytes.byteOffset + at - range.at, end - at)
   }
   for (let i = 0; i < wanted.length; i++) {
     if (pieces[i]) continue
@@ -390,7 +508,7 @@ async function openPieces(tx: Tx, database: string, wanted: WantedPiece[], keep:
     }
     if (keep) remember(cacheKey(database, head, piece), pieces[i]!)
   }
-  return pieces as string[][]
+  return present()
 }
 
 /** Every line of a block, given its whole payload. */
@@ -655,10 +773,11 @@ function sortFields(collection: string): { cluster: string | null; order: string
 }
 
 /**
- * Packs lines into a block and writes it: a new row, or over the block `id`. Within the block, rows
+ * Packs lines into a block and writes it: a new row, over the block `id`, or as a new row under the
+ * id `returning` had in the arctic table. Within the block, rows
  * one read wants together lie in neighbouring pieces, in the order it wants them.
  */
-async function writeBlock(tx: Tx, database: string, collection: string, lines: Line[], id: string | null): Promise<{ bytes: number; raw: number }> {
+async function writeBlock(tx: Tx, database: string, collection: string, lines: Line[], id: string | null, returning?: string): Promise<{ bytes: number; raw: number }> {
   const { cluster, order } = sortFields(collection)
   const rows: { line: Line; doc: unknown; cluster: string; order: number }[] = []
   for (const line of lines) {
@@ -689,8 +808,9 @@ async function writeBlock(tx: Tx, database: string, collection: string, lines: L
   const columns = `rows, raw_bytes, created_min, created_max, updated_min, updated_max, ids, keys, masks, bounds, pieces, checksum, payload`
   const values = `$2, $3, $4, $5, $6, $7, $8::bigint[], $9::bigint[], $10::bigint[], $11::jsonb, $12::json, $13, $14`
   const params = [sorted.length, rawBytes, ...created, ...updated, ids, meta.keys, meta.masks, bounds, pieces, checksumOf(payload), payload]
-  if (id === null) await tx.unsafe(`INSERT INTO ${coldTable(database)} (collection, ${columns}, archived_at) VALUES ($1, ${values}, $15)`, [collection, ...params, Date.now()] as any[])
-  else await tx.unsafe(`UPDATE ${coldTable(database)} SET (${columns}) = (${values}) WHERE id = $1`, [id, ...params] as any[])
+  if (returning) await tx.unsafe(`INSERT INTO ${coldTable(database)} (collection, ${columns}, archived_at, id) VALUES ($1, ${values}, $15, $16)`, [collection, ...params, Date.now(), returning] as any[])
+  else if (id === null) await tx.unsafe(`INSERT INTO ${coldTable(database)} (collection, ${columns}, archived_at) VALUES ($1, ${values}, $15)`, [collection, ...params, Date.now()] as any[])
+  else await tx.unsafe(`UPDATE ONLY ${coldTable(database)} SET (${columns}) = (${values}) WHERE id = $1`, [id, ...params] as any[])
   return { bytes: payload.length, raw: rawBytes }
 }
 
@@ -767,24 +887,34 @@ function blocksWith(tx: Tx, database: string, collection: string, ids: string[],
   const positions = hashes.length < 9
     ? `SELECT unnest(array_positions(ids, k)) FROM unnest($2::bigint[]) AS k`
     : `SELECT n::int FROM unnest(ids) WITH ORDINALITY AS u(x, n) WHERE x = ANY($2::bigint[])`
-  return viaIndex(tx, `SELECT ${columns}, ARRAY(${positions}) AS positions FROM ${coldTable(database)}
+  return viaIndex(tx, `SELECT ${columns}, ARRAY(${positions}) AS positions FROM ONLY ${coldTable(database)}
      WHERE collection = $1 AND ids && $2::bigint[] ORDER BY id ${tail}`, [collection, hashes])
 }
 
 /**
  * Takes rows out of cold storage inside the caller's transaction. `thaw` puts them back in
- * the hot table, `remove` drops them, `peek` only reports them. Returns the rows found.
+ * the hot table, `remove` drops them, `replace` drops them for a hot row already saved, `peek` only
+ * reports them. Returns the rows found. None of them asks the destination for anything: an arctic row
+ * that goes is named in its block's `removed`, and a replaced one is settled later.
  */
 export async function takeCold(
   tx: Tx,
   database: string,
   collection: string,
   ids: string[],
-  mode: 'thaw' | 'remove' | 'peek'
-): Promise<ColdRow[]> {
+  mode: 'thaw' | 'remove' | 'replace' | 'peek'
+): Promise<TakenRow[]> {
   if (!ids.length || !(await hasColdTable(database, tx))) return []
-  if (mode === 'peek') return peekCold(tx, database, collection, ids)
-  const blocks = (await blocksWith(tx, database, collection, ids, `${HEAD_COLUMNS}, payload`, 'FOR UPDATE')) as (BlockHead & { positions: number[]; payload: Buffer })[]
+  if (mode === 'peek') return [...(await peekCold(tx, database, collection, ids)), ...(await dropArctic(tx, database, collection, ids, mode))]
+  const found = await takePacked(tx, database, collection, ids, mode)
+  if (mode === 'thaw' || !arcticFilters.has(keyOf(database, collection))) return found
+  return [...found, ...(await dropArctic(tx, database, collection, ids, mode))]
+}
+
+type TakenRow = { id: string; created_at?: number }
+
+async function takePacked(tx: Tx, database: string, collection: string, ids: string[], mode: 'thaw' | 'remove' | 'replace'): Promise<ColdRow[]> {
+  const blocks = (await blocksWith(tx, database, collection, ids, `${headColumns(database)}, payload`, 'FOR UPDATE')) as (BlockHead & { positions: number[]; payload: Buffer })[]
   const wanted = new Set(ids)
   const isWanted = (line: string) => wanted.has(lineId(line))
   const found: ColdRow[] = []
@@ -798,7 +928,7 @@ export async function takeCold(
       if (!taken.length) continue
       if (left) {
         await tx.unsafe(
-          `UPDATE ${coldTable(database)} SET rows = $2, raw_bytes = raw_bytes - $3, checksum = $4, payload = $5, pieces = $6::json,
+          `UPDATE ONLY ${coldTable(database)} SET rows = $2, raw_bytes = raw_bytes - $3, checksum = $4, payload = $5, pieces = $6::json,
              ids = ARRAY(SELECT x FROM unnest(ids) WITH ORDINALITY AS u(x, n) WHERE n <> ALL($7::int[]) ORDER BY n) WHERE id = $1`,
           [block.id, left, taken.reduce((sum, line) => sum + Buffer.byteLength(line) + 1, 0), checksumOf(rest.payload), rest.payload, rest.dir, rest.positions.map((n) => n + 1)] as any[]
         )
@@ -810,7 +940,7 @@ export async function takeCold(
       if (!taken.length) continue
       if (left) await writeBlock(tx, database, collection, lines.filter((line) => !isWanted(line)).map(splitLine), block.id)
     }
-    if (!left) await tx.unsafe(`DELETE FROM ${coldTable(database)} WHERE id = $1`, [block.id])
+    if (!left) await tx.unsafe(`DELETE FROM ONLY ${coldTable(database)} WHERE id = $1`, [block.id])
     for (const line of taken) found.push(parseLine(line))
     if (mode === 'thaw') {
       await recordConflicts(tx, database, collection, await countConflicts(tx, database, collection, taken))
@@ -844,7 +974,106 @@ async function countConflicts(q: Tx | typeof sql, database: string, collection: 
 
 /** Cold rows by id, without changing anything, unpacking only the pieces that hold them. */
 async function peekCold(tx: Tx, database: string, collection: string, ids: string[]): Promise<ColdRow[]> {
-  return rowsOf(tx, database, await blocksWith(tx, database, collection, ids, HEAD_COLUMNS), ids)
+  return rowsOf(tx, database, await blocksWith(tx, database, collection, ids, headColumns(database)), ids)
+}
+
+const printOf = (hash: string): Uint8Array => {
+  const bytes = Buffer.alloc(8)
+  bytes.writeBigInt64BE(BigInt(hash))
+  return bytes.subarray(0, PRINT)
+}
+const printNumber = (bytes: Buffer, at: number) => bytes.readUInt32BE(at) * 65_536 + bytes.readUInt16BE(at + 4)
+
+type ArcticHead = BlockHead & { positions: number[]; held: string[] }
+
+/**
+ * The arctic blocks that hold these ids, from what is kept here: the filter names the blocks that may,
+ * their `prints` say where each id is (positions from 1). A print is 48 bits of the id's hash; two ids
+ * sharing one inside the same block is a 1 in 70 billion chance per lookup.
+ */
+async function arcticBlocksWith(q: Tx | typeof sql, database: string, collection: string, ids: string[], tail = ''): Promise<{ named: number; heads: ArcticHead[] }> {
+  const filter = arcticFilters.get(keyOf(database, collection))
+  if (!filter) return { named: 0, heads: [] }
+  const byPrint = new Map<number, string>()
+  const blocks = new Set<string>()
+  for (const id of ids) {
+    const print = printOf(hash64(`${collection}\x1d${id}`))
+    byPrint.set(printNumber(Buffer.from(print), 0), id)
+    for (const block of filter.candidates(print)) blocks.add(block)
+  }
+  if (!blocks.size) return { named: 0, heads: [] }
+  const rows = await q.unsafe<(BlockHead & { prints: Buffer })[]>(
+    `SELECT ${headColumns(database)}, prints FROM ${arcticTable(database)} WHERE collection = $1 AND id = ANY($2::bigint[]) ORDER BY id ${tail}`,
+    [collection, [...blocks]])
+  const heads: ArcticHead[] = []
+  for (const { prints, ...head } of rows) {
+    const removed = new Set(head.removed)
+    const positions: number[] = []
+    const held: string[] = []
+    for (let at = 0; at < prints.length; at += PRINT) {
+      const id = byPrint.get(printNumber(prints, at))
+      if (id === undefined || removed.has(id)) continue
+      positions.push(at / PRINT + 1)
+      held.push(id)
+    }
+    if (held.length) heads.push({ ...head, positions, held })
+  }
+  return { named: blocks.size, heads }
+}
+
+/** The arctic part of `takeCold`. */
+async function dropArctic(tx: Tx, database: string, collection: string, ids: string[], mode: 'remove' | 'replace' | 'peek'): Promise<TakenRow[]> {
+  const { named, heads } = await arcticBlocksWith(tx, database, collection, ids, mode === 'peek' ? '' : 'FOR UPDATE')
+  const found: TakenRow[] = heads.flatMap((head) => head.held.map((id) => ({ id })))
+  if (mode === 'peek') return found
+  // A block that came back to the block table after `takePacked` looked there has its rows there now.
+  if (heads.length < named) found.push(...(await takePacked(tx, database, collection, ids, mode)))
+  if (mode === 'replace') {
+    const held = heads.flatMap((head) => head.held)
+    if (held.length) await tx.unsafe(`INSERT INTO ${UNSETTLED} SELECT $1, $2, unnest($3::text[]) ON CONFLICT DO NOTHING`, [database, collection, held])
+    return found
+  }
+  for (const head of heads) await strike(tx, database, collection, head, head.held)
+  return found
+}
+
+/** Takes rows out of an arctic block whose row the caller has locked. Its object goes with the last of them. */
+async function strike(tx: Tx, database: string, collection: string, head: BlockHead, ids: string[]) {
+  const [{ rows }] = await tx.unsafe<{ rows: number }[]>(
+    `UPDATE ${arcticTable(database)} SET removed = coalesce(removed, '{}') || $2::text[], rows = rows - $3 WHERE id = $1 RETURNING rows`, [head.id, ids, ids.length])
+  if (rows <= 0) {
+    await tx.unsafe(`DELETE FROM ${arcticTable(database)} WHERE id = $1`, [head.id])
+    await tx.unsafe(`INSERT INTO ${OBJECTS} (object) VALUES ($1)`, [head.object!])
+  }
+  await tx.unsafe(`DELETE FROM ${UNSETTLED} WHERE database = $1 AND collection = $2 AND id = ANY($3::text[])`, [database, collection, ids])
+  adjustTotals(database, collection, rows <= 0 ? -1 : 0, -ids.length)
+}
+
+/**
+ * Brings arctic rows back hot. The rows are fetched first, on the arctic pool, so the transaction
+ * that moves them waits on nothing; if another request took a row out of the block meanwhile, that one counts.
+ */
+export async function recall(database: string, collection: string, ids: string[]) {
+  if (!arcticFilters.has(keyOf(database, collection))) return
+  const hot = qualifiedTableName(database, collection)
+  const { heads } = await arcticBlocksWith(sql, database, collection, ids)
+  if (!heads.length) return
+  const wanted = new Set(ids)
+  for (const head of heads) {
+    const pieces = [...new Set(head.positions.map((n) => pieceAt(directory(head), n - 1)))]
+    const lines = (await onArcticPool((tx) => openPieces(tx, database, pieces.map((piece) => ({ head, piece })), true))).flat().filter((line) => wanted.has(lineId(line)))
+    if (!lines.length) continue
+    await sql.begin(async (tx) => {
+      const taken = lines.map(lineId)
+      // Hot rows before the block, the order a delete by query locks them in.
+      await tx.unsafe(`SELECT 1 FROM ${hot} WHERE id = ANY($1::text[]) ORDER BY id FOR UPDATE`, [taken])
+      const [still] = await tx.unsafe(
+        `SELECT 1 FROM ${arcticTable(database)} WHERE id = $1 AND object = $2 AND NOT coalesce(removed, '{}') && $3::text[] FOR UPDATE`, [head.id, head.object!, taken])
+      if (!still) return
+      await insertHot(tx, database, collection, lines)
+      await strike(tx, database, collection, head, taken)
+    })
+  }
 }
 
 async function rowsOf(tx: Tx, database: string, heads: (BlockHead & { positions: number[] })[], ids: string[]): Promise<ColdRow[]> {
@@ -912,6 +1141,8 @@ const FILTER_BITS = 12
 const FILTER_HASHES = 8
 const keyFilters = new Map<string, KeyFilter>()
 const idFilters = new Map<string, KeyFilter>()
+/** Per collection, which arctic blocks may hold a row id. A collection has one from its first moved block on. */
+const arcticFilters = new Map<string, BlockFilter>()
 let filtersReady = false
 let moving = 0
 let moves = 0
@@ -972,6 +1203,51 @@ async function buildFilters() {
   if (blocks) console.log(`ezbase: read the keys of ${blocks} cold blocks in ${Math.round(performance.now() - t0)} ms`)
 }
 
+function fileArctic(database: string, collection: string, block: string, prints: Uint8Array) {
+  const key = keyOf(database, collection)
+  const filter = arcticFilters.get(key) ?? new BlockFilter()
+  filter.add(block, prints)
+  arcticFilters.set(key, filter)
+}
+
+/** Finds the databases with arctic blocks and files their rows, before the first request: without its filter an arctic row reads as missing. */
+async function buildArcticFilters() {
+  const t0 = performance.now()
+  let blocks = 0
+  for (const database of await coldDatabases()) {
+    const [{ exists }] = await sql<{ exists: boolean }[]>`SELECT to_regclass(${arcticTable(database)}) IS NOT NULL AS exists`
+    if (!exists) continue
+    arcticDatabases.add(database)
+    let after = '0'
+    for (;;) {
+      const rows = await sql.unsafe<{ id: string; collection: string; prints: Buffer }[]>(
+        `SELECT id, collection, prints FROM ${arcticTable(database)} WHERE id > $1 ORDER BY id LIMIT 256`, [after])
+      if (!rows.length) break
+      for (const row of rows) fileArctic(database, row.collection, row.id, row.prints)
+      after = rows[rows.length - 1].id
+      blocks += rows.length
+    }
+  }
+  const bytes = [...arcticFilters.values()].reduce((sum, filter) => sum + filter.bytes, 0)
+  if (blocks) console.log(`ezbase: read the rows of ${blocks} arctic blocks in ${Math.round(performance.now() - t0)} ms, ${bytes} bytes in memory`)
+}
+
+/** Replaces the collection's id filter with one of the blocks still here, so moving blocks out gives its memory back. */
+async function refileIds(database: string, collection: string) {
+  const filter = new KeyFilter()
+  let after = '0'
+  for (;;) {
+    const rows = await sql.unsafe<{ id: string; ids: Buffer | null }[]>(
+      `SELECT id, (SELECT string_agg(int8send(i), ''::bytea) FROM unnest(ids) i) AS ids
+       FROM ONLY ${coldTable(database)} WHERE collection = $1 AND id > $2 ORDER BY id LIMIT 64`, [collection, after])
+    if (!rows.length) break
+    for (const { ids } of rows) for (let o = 0; o + 8 <= (ids?.length ?? 0); o += 8) filter.add(ids!.readUInt32BE(o), ids!.readUInt32BE(o + 4))
+    after = rows[rows.length - 1].id
+    await yieldToRequests()
+  }
+  idFilters.set(keyOf(database, collection), filter)
+}
+
 const holds = (filter: KeyFilter, text: string) => {
   const digest = createHash('md5').update(text, 'utf8').digest()
   return filter.has(digest.readUInt32BE(0), digest.readUInt32BE(4))
@@ -980,8 +1256,10 @@ const holds = (filter: KeyFilter, text: string) => {
 /** Whether a block may have been written with this row: false only once every block's ids are in the filter and this one is not. */
 export function mayBeCold(database: string, collection: string, id: string): boolean {
   if (!filtersReady) return true
-  const filter = idFilters.get(keyOf(database, collection))
-  return !!filter && holds(filter, `${collection}\x1d${id}`)
+  const key = keyOf(database, collection)
+  const filter = idFilters.get(key)
+  if (filter && holds(filter, `${collection}\x1d${id}`)) return true
+  return !!arcticFilters.get(key)?.candidates(printOf(hash64(`${collection}\x1d${id}`))).length
 }
 
 /** Whether no block of the scope's collection can hold a row it selects: some pinned field has none of its values in the filter. */
@@ -1020,24 +1298,24 @@ async function hasColdTable(database: string, q: Tx | typeof sql = sql): Promise
  * once, a block wrote 9.4 MB of WAL in one statement, more than Postgres's WAL buffers hold, and under
  * Aura's post-restart burst every save waited up to 1.5 s behind it. Until the block is gone its
  * restored rows are both hot and cold, and read as their hot copy. A row that was hot before with
- * other contents keeps them, the newer ones: every write lands hot. Returns null when no blocks are left.
+ * other contents keeps them, the newer ones: every write lands hot. Returns null when no blocks are left here.
  */
 async function thawBlock(database: string, collection: string): Promise<{ rows: number; conflicts: number } | null> {
   const cold = coldTable(database)
   let t0 = performance.now()
   const [block] = await sql.unsafe<(BlockHead & { payload: Buffer })[]>(
-    `SELECT ${HEAD_COLUMNS}, payload FROM ${cold} WHERE collection = $1 ORDER BY id LIMIT 1`, [collection])
+    `SELECT ${headColumns(database)}, payload FROM ONLY ${cold} WHERE collection = $1 ORDER BY id LIMIT 1`, [collection])
   if (!block) return null
   const lines = openBlock(block)
   const conflicts = await countConflicts(sql, database, collection, lines)
   for (let start = 0; start < lines.length; start += THAW_ROWS) {
     const unchanged = await sql.begin(async (tx) => {
       // A save or delete of a cold row rewrites its block; what was read of it is then out of date.
-      const [held] = await tx.unsafe(`SELECT 1 FROM ${cold} WHERE id = $1 AND checksum = $2 FOR UPDATE`, [block.id, block.checksum])
+      const [held] = await tx.unsafe(`SELECT 1 FROM ONLY ${cold} WHERE id = $1 AND checksum = $2 FOR UPDATE`, [block.id, block.checksum])
       if (!held) return false
       await insertHot(tx, database, collection, lines.slice(start, start + THAW_ROWS))
       if (start + THAW_ROWS >= lines.length) {
-        await tx.unsafe(`DELETE FROM ${cold} WHERE id = $1`, [block.id])
+        await tx.unsafe(`DELETE FROM ONLY ${cold} WHERE id = $1`, [block.id])
         await recordConflicts(tx, database, collection, conflicts)
       }
       return true
@@ -1051,6 +1329,35 @@ async function thawBlock(database: string, collection: string): Promise<{ rows: 
 
 // ── Reads ────────────────────────────────────────────────────────
 
+/**
+ * Connections for work that waits on the destination. However slow it gets, only reads that need it
+ * queue behind each other; every other request keeps the main pool to itself.
+ */
+const arcticPool = connect(8, 60)
+
+function onArcticPool<T>(work: (tx: Tx) => Promise<T>, isolation = 'isolation level repeatable read'): Promise<T> {
+  return arcticPool.begin(isolation, async (tx) => {
+    fetches.set(tx, { requests: 0, bytes: 0 })
+    return work(tx)
+  }) as Promise<T>
+}
+
+/** A transaction that may read arctic blocks: it starts on the main pool and over again on the arctic one if it does. */
+export async function coldTransaction<T>(work: (tx: Tx) => Promise<T>): Promise<T> {
+  try {
+    return (await sql.begin(work)) as T
+  } catch (error) {
+    if (!(error instanceof NeedsDestination)) throw error
+    return onArcticPool(work, '')
+  }
+}
+
+/** One snapshot for work that cannot start over, such as a backup writing its archive. */
+export function coldSnapshot<T>(database: string, collection: string, work: (tx: Tx) => Promise<T>): Promise<T> {
+  if (arcticFilters.has(keyOf(database, collection))) return onArcticPool(work)
+  return sql.begin('isolation level repeatable read', work) as Promise<T>
+}
+
 /** Reads in one snapshot, its BEGIN going out in the same write as the first statement and its COMMIT not waited for. */
 async function inSnapshot<T>(read: (tx: Tx) => Promise<T>): Promise<T> {
   const conn = await sql.reserve()
@@ -1063,6 +1370,7 @@ async function inSnapshot<T>(read: (tx: Tx) => Promise<T>): Promise<T> {
     return out
   } catch (error) {
     end('ROLLBACK')
+    if (error instanceof NeedsDestination) return onArcticPool(read)
     throw error
   }
 }
@@ -1078,15 +1386,19 @@ export async function readDoc(database: string, collection: string, id: string):
   }
   if (!(await hasColdTable(database))) return (await hotRow(sql as unknown as Tx)) ?? null
   return inSnapshot(async (tx) => {
-    const [row, heads] = await Promise.all([hotRow(tx), blocksWith(tx, database, collection, [id], HEAD_COLUMNS)])
-    return row ?? (await rowsOf(tx, database, heads, [id]))[0] ?? null
+    const [row, heads, arctic] = await Promise.all([
+      hotRow(tx),
+      blocksWith(tx, database, collection, [id], headColumns(database)),
+      arcticBlocksWith(tx, database, collection, [id]),
+    ])
+    return row ?? (await rowsOf(tx, database, [...heads, ...arctic.heads], [id]))[0] ?? null
   })
 }
 
 export type ColdScope = { collection: string; wheres: WhereClause[]; filters?: AppliedFilter[]; main?: boolean }
 export type { ColdOrder }
-/** What a read took from cold storage: blocks looked into, pieces unpacked, and the rows in them. */
-export type ColdInfo = { blocks: number; pieces: number; rows: number; ms: number }
+/** What a read took from cold storage: blocks looked into, pieces unpacked, the rows in them, and what it fetched from the destination. */
+export type ColdInfo = { blocks: number; pieces: number; rows: number; ms: number; fetched?: { requests: number; bytes: number } }
 
 /** The collections a query reads that hold or may hold cold rows: the queried one and any `in` subquery's. */
 export function coldScopes(
@@ -1407,7 +1719,7 @@ async function wantedPieces(tx: Tx, database: string, scope: ColdScope | null, i
   const compared = scope ? comparisons(scope.wheres) : []
   const masks = conditions.map((_, i) => `bit_or(m) FILTER (WHERE k = ANY($${i + 2}::bigint[]))`)
   const heads = await tx.unsafe<(BlockHead & { held: (string | null)[] | null })[]>(
-    `SELECT ${HEAD_COLUMNS}, ${masks.length ? `(SELECT to_json(ARRAY[${masks.join(', ')}]::text[]) FROM unnest(keys, masks) AS held(k, m))` : 'NULL'} AS held
+    `SELECT ${headColumns(database)}, ${masks.length ? `(SELECT to_json(ARRAY[${masks.join(', ')}]::text[]) FROM unnest(keys, masks) AS held(k, m))` : 'NULL'} AS held
      FROM ${coldTable(database)} WHERE id = ANY($1::bigint[]) ORDER BY array_position($1::bigint[], id)`,
     [ids, ...conditions.map((condition) => condition.hashes)] as any[],
     { prepare: true }
@@ -1542,9 +1854,13 @@ async function mergePage(
     }
     const missing = end - page.coldRows - page.hotRows
     piecesNext = Math.max(piecesNext, Math.ceil(missing / 64) + 1)
+    // Each round of arctic pieces costs a trip to the destination, so a round takes more of them.
+    const away = !!open[0]?.head.object
+    if (away) piecesNext = Math.max(piecesNext, ARCTIC_PIECES)
+    const most = away ? BLOCK_ROWS * 4 : BLOCK_ROWS
     let n = 0
     let rows = 0
-    while (n < open.length && n < piecesNext && open[n].rank <= page.last && (n === 0 || rows + rowsIn(open[n]) <= BLOCK_ROWS)) {
+    while (n < open.length && n < piecesNext && open[n].rank <= page.last && (n === 0 || rows + rowsIn(open[n]) <= most)) {
       if (n && queue.length && queue[0].rank <= open[n].rank) break
       rows += rowsIn(open[n++])
     }
@@ -1634,7 +1950,7 @@ export async function coldQuery<T>(
   const mergeable = paged && !paged.explain && scopes.length === 1 && paged.offset + paged.limit! <= MERGED_ROWS
     && !(paged.projected && paged.offset) && FIELD_RE.test(paged.order.field)
   const merge = mergeable ? rowTest(scopes[0].wheres, scopes[0].filters) : null
-  const info = (blocks: number, pieces: number, rows: number): ColdInfo => ({ blocks, pieces, rows, ms: performance.now() - t0 })
+  const spent = (blocks: number, pieces: number, rows: number): ColdInfo => ({ blocks, pieces, rows, ms: performance.now() - t0 })
   const lastOf = (rows: unknown) => {
     const list = rows as { id: string }[]
     return list.length === paged!.limit ? list[list.length - 1].id : null
@@ -1644,10 +1960,11 @@ export async function coldQuery<T>(
     const seen = moves
     const { query, params } = opts.build()
     const result = await opts.run(sql as unknown as Tx, query, params, 0)
-    if (moving === 0 && moves === seen) return { result, cold: info(0, 0, 0) }
+    if (moving === 0 && moves === seen) return { result, cold: spent(0, 0, 0) }
   }
 
   return inSnapshot(async (tx) => {
+    const info = (blocks: number, pieces: number, rows: number): ColdInfo => ({ ...spent(blocks, pieces, rows), fetched: fetches.get(tx) })
     const hotTable = qualifiedTableName(database, main)
     const hotSource = `(SELECT id, data, created_at, updated_at FROM pg_temp.ezbase_hot) AS docs`
     const createHot = () => tx.unsafe(`CREATE TEMP TABLE ezbase_hot (id text, data jsonb COMPRESSION lz4, created_at bigint, updated_at bigint) ON COMMIT DROP`)
@@ -1804,14 +2121,22 @@ export async function deleteColdWhere(
   return { sources, removed: removed.map((row) => row.id) }
 }
 
+/** An arctic block's whole payload, checked against the checksum kept here. */
+async function wholeObject(head: BlockHead): Promise<Buffer> {
+  const payload = Buffer.from(await getObject(head.object!))
+  if (checksumOf(payload) !== String(head.checksum)) throw new DestinationUnreachable(`The destination returned other bytes than were written for ${head.object}`)
+  return payload
+}
+
 /** Every cold row of a collection that is not also hot, as backup JSONL lines, read in the caller's snapshot. */
 export async function* coldBackupLines(tx: Tx, database: string, collection: string): AsyncGenerator<string> {
   if (!(await hasColdTable(database, tx))) return
   const ids = await tx.unsafe<{ id: string }[]>(`SELECT id FROM ${coldTable(database)} WHERE collection = $1 ORDER BY id`, [collection])
   for (const { id } of ids) {
-    const [block] = await tx.unsafe<(BlockHead & { payload: Buffer })[]>(`SELECT ${HEAD_COLUMNS}, payload FROM ${coldTable(database)} WHERE id = $1`, [id])
+    const [block] = await tx.unsafe<(BlockHead & { payload: Buffer })[]>(`SELECT ${headColumns(database)}, payload FROM ${coldTable(database)} WHERE id = $1`, [id])
     if (!block) continue
-    const [lines = []] = await withoutHot(tx, qualifiedTableName(database, collection), [openBlock(block)])
+    if (block.object) block.payload = await wholeObject(block)
+    const [lines = []] = await withoutHot(tx, qualifiedTableName(database, collection), [stillThere(block, openBlock(block))])
     for (const line of lines) {
       const idEnd = lineIdEnd(line)
       const afterCreated = line.indexOf(',', idEnd + 1)
@@ -1866,7 +2191,7 @@ async function rest(database: string, collection: string, t0: number, times: num
 
 /** Read from the lock VACUUM holds: Postgres shows autovacuum's progress only to a role that may read every session's statistics. */
 async function vacuuming(database: string, collection: string): Promise<boolean> {
-  const tables = [qualifiedTableName(database, collection), coldTable(database)]
+  const tables = [qualifiedTableName(database, collection), coldTable(database), ...(arcticDatabases.has(database) ? [arcticTable(database)] : [])]
   const rows = await sql`
     SELECT 1 FROM pg_locks l
     JOIN pg_class c ON l.relation IN (c.oid, c.reltoastrelid)
@@ -1958,7 +2283,7 @@ async function archive(database: string, collection: string, afterDays: number) 
       await conn.unsafe(`SET vacuum_cost_delay = '2ms'; SET vacuum_cost_limit = 200`)
       await conn.unsafe(`VACUUM (ANALYZE) ${qualifiedTableName(database, collection)}`)
       await conn.unsafe(`ANALYZE ${coldTable(database)}`)
-      if (moved >= hotBefore * REINDEX_FRACTION) await reindex(conn, database, collection)
+      if (moved >= hotBefore * REINDEX_FRACTION) await reindex(conn, database, `col_${collection}`)
     })
   }
 }
@@ -1979,18 +2304,18 @@ async function maintenance<T>(fn: (conn: postgres.ReservedSql<{}>) => Promise<T>
 }
 
 /**
- * Rebuilds a collection's indexes after a pass took a large share of its rows. Deleted rows only
+ * Rebuilds a table's indexes after a pass took a large share of its rows. Deleted rows only
  * free their index entries for reuse; REINDEX CONCURRENTLY writes compact copies and returns the
  * space to the disk without blocking reads or writes.
  */
-async function reindex(conn: postgres.ReservedSql<{}>, database: string, collection: string) {
+async function reindex(conn: postgres.ReservedSql<{}>, database: string, table: string) {
   const indexes = await conn<{ name: string; bytes: string }[]>`
     SELECT c.relname AS name, pg_relation_size(c.oid) AS bytes
     FROM pg_index i
     JOIN pg_class c ON c.oid = i.indexrelid
     JOIN pg_class t ON t.oid = i.indrelid
     JOIN pg_namespace n ON n.oid = t.relnamespace
-    WHERE n.nspname = ${`db_${database}`} AND t.relname = ${`col_${collection}`} AND i.indisvalid
+    WHERE n.nspname = ${`db_${database}`} AND t.relname = ${table} AND i.indisvalid
     ORDER BY pg_relation_size(c.oid) DESC`
   let before = 0
   let after = 0
@@ -2007,29 +2332,33 @@ async function reindex(conn: postgres.ReservedSql<{}>, database: string, collect
       await conn.unsafe(`DROP INDEX CONCURRENTLY IF EXISTS ${schemaName(database)}."${name}_ccnew"`).catch(() => {})
     }
   }
-  if (before) console.log(`ezbase: rebuilt ${database}.${collection} indexes: ${before} → ${after} bytes`)
+  if (before) console.log(`ezbase: rebuilt ${database}.${table} indexes: ${before} → ${after} bytes`)
 }
 
 /**
  * Rewrites blocks packed under an older indexes.json, or by 1.27 and 1.28, from their own rows, so
- * their order, pieces, keys and bounds match the current one.
+ * their order, pieces, keys and bounds match the current one. Arctic blocks keep theirs: reads that
+ * the old keys cannot narrow look into every one of them.
  */
 async function rekey(database: string, collection: string) {
   const key = keyOf(database, collection)
   const marker = keySpec(collection).marker
-  const stale = await sql.unsafe<{ id: string }[]>(
-    `SELECT id FROM ${coldTable(database)} WHERE collection = $1 AND NOT keys @> ARRAY[$2::bigint] ORDER BY id`, [collection, marker])
-  if (!stale.length) {
+  const old = await sql.unsafe<{ id: string; away: boolean }[]>(
+    `SELECT id, tableoid <> $3::regclass AS away FROM ${coldTable(database)} WHERE collection = $1 AND NOT keys @> ARRAY[$2::bigint] ORDER BY id`,
+    [collection, marker, coldTable(database)])
+  if (!old.length) {
     freshSpec.set(key, marker)
     return
   }
   freshSpec.delete(key)
+  const stale = old.filter((block) => !block.away)
+  if (!stale.length) return
   activity.set(key, { state: 'rekeying', since: Date.now() })
   try {
     for (const { id } of stale) {
       const t0 = performance.now()
       await movingBlocks(() => sql.begin(async (tx) => {
-        const [block] = await tx.unsafe<(BlockHead & { payload: Buffer })[]>(`SELECT ${HEAD_COLUMNS}, payload FROM ${coldTable(database)} WHERE id = $1 FOR UPDATE SKIP LOCKED`, [id])
+        const [block] = await tx.unsafe<(BlockHead & { payload: Buffer })[]>(`SELECT ${headColumns(database)}, payload FROM ONLY ${coldTable(database)} WHERE id = $1 FOR UPDATE SKIP LOCKED`, [id])
         if (!block) return
         await writeBlock(tx, database, collection, openBlock(block).map(splitLine), id)
       }))
@@ -2053,6 +2382,7 @@ async function thaw(database: string, collection: string) {
       }
       const block = await thawBlock(database, collection)
       if (!block) {
+        if (await returnBlock(database, collection)) continue
         totals.delete(key)
         break
       }
@@ -2070,25 +2400,230 @@ async function thaw(database: string, collection: string) {
   }
 }
 
+/** Moves the collection's blocks whose rows were all created and last updated more than `afterDays` ago to the destination. */
+async function moveOut(database: string, collection: string, afterDays: number) {
+  const key = keyOf(database, collection)
+  if (!destinationSet()) {
+    activity.set(key, { state: 'waiting for destination', since: Date.now() })
+    return
+  }
+  const cutoff = Date.now() - afterDays * DAY_MS
+  const due = await sql.unsafe<{ id: string }[]>(
+    `SELECT id FROM ONLY ${coldTable(database)} WHERE collection = $1 AND created_max < $2 AND updated_max < $2 AND pieces IS NOT NULL ORDER BY id`, [collection, cutoff])
+  if (!due.length) {
+    activity.delete(key)
+    return
+  }
+  try {
+    await ensureArcticTable(database)
+  } catch (error) {
+    if ((error as { code?: string }).code !== '55P03') throw error
+    lastPass.delete(key)
+    return
+  }
+  activity.set(key, { state: 'moving to arctic', since: Date.now() })
+  let moved = 0
+  try {
+    for (const { id } of due) {
+      if (!(present && file.collections[collection]?.arcticAfterDays !== undefined)) break
+      const t0 = performance.now()
+      if (await moveBlock(database, collection, id)) moved++
+      await rest(database, collection, t0, 1)
+    }
+  } finally {
+    activity.delete(key)
+    if (moved) {
+      console.log(`ezbase: moved ${moved} blocks of ${database}.${collection} to the destination`)
+      await refileIds(database, collection)
+      await maintenance((conn) => shrink(conn, database))
+    }
+  }
+}
+
+/**
+ * Moves one block: writes its payload to a new object, reads it back, compares, and only then
+ * swaps the block's row from the block table to the arctic one, in one transaction. The object is
+ * listed as unused until that transaction commits, so a crash before it leaves the block here and
+ * the object to `sweep`. A block a save or delete rewrote meanwhile stays, and goes with the next pass.
+ */
+async function moveBlock(database: string, collection: string, id: string): Promise<boolean> {
+  const cold = coldTable(database)
+  const [block] = await sql.unsafe<{ ids: string[]; checksum: string; payload: Buffer<ArrayBuffer> }[]>(`SELECT ids, checksum, payload FROM ONLY ${cold} WHERE id = $1`, [id])
+  if (!block) return false
+  if (checksumOf(block.payload) !== String(block.checksum)) throw new Error(`cold block ${id} does not match its checksum`)
+  const object = `${database}/${collection}/${crypto.randomUUID()}`
+  await sql.unsafe(`INSERT INTO ${OBJECTS} (object) VALUES ($1)`, [object])
+  await putObject(object, block.payload)
+  if (!block.payload.equals(await getObject(object))) throw new DestinationUnreachable(`The destination returned other bytes than were written for ${object}`)
+  const prints = Buffer.concat(block.ids.map(printOf))
+  fileArctic(database, collection, id, prints)
+  return movingBlocks(() => sql.begin(async (tx) => {
+    const columns = `id, collection, rows, raw_bytes, created_min, created_max, updated_min, updated_max, keys, masks, bounds, pieces, checksum, archived_at`
+    const swapped = await tx.unsafe(
+      `WITH gone AS (DELETE FROM ONLY ${cold} WHERE id = $1 AND checksum = $2 RETURNING *)
+       INSERT INTO ${arcticTable(database)} (${columns}, ids, payload, object, prints) SELECT ${columns}, '{}', '', $3, $4 FROM gone`, [id, block.checksum, object, prints])
+    if (!swapped.count) return false
+    const listed = await tx.unsafe(`DELETE FROM ${OBJECTS} WHERE object = $1`, [object])
+    if (listed.count !== 1) throw new Error(`${object} is no longer listed; block ${id} stays here`)
+    return true
+  }))
+}
+
+/** Brings one arctic block back to the block table, without the rows it has lost. Returns whether there was one. */
+async function returnBlock(database: string, collection: string): Promise<boolean> {
+  if (!arcticDatabases.has(database)) return false
+  const arctic = arcticTable(database)
+  const [head] = await sql.unsafe<BlockHead[]>(`SELECT ${headColumns(database)} FROM ${arctic} WHERE collection = $1 ORDER BY id LIMIT 1`, [collection])
+  if (!head) return false
+  const t0 = performance.now()
+  const lines = stillThere(head, openBlock({ ...head, payload: await wholeObject(head) }))
+  await movingBlocks(() => sql.begin(async (tx) => {
+    const [same] = await tx.unsafe(
+      `SELECT 1 FROM ${arctic} WHERE id = $1 AND object = $2 AND coalesce(removed, '{}') = $3::text[] FOR UPDATE`, [head.id, head.object!, head.removed ?? []])
+    if (!same) return
+    await writeBlock(tx, database, collection, lines.map(splitLine), null, head.id)
+    await tx.unsafe(`DELETE FROM ${arctic} WHERE id = $1`, [head.id])
+    await tx.unsafe(`INSERT INTO ${OBJECTS} (object) VALUES ($1)`, [head.object!])
+  }))
+  await rest(database, collection, t0, 1)
+  return true
+}
+
+async function bringBack(database: string, collection: string) {
+  const key = keyOf(database, collection)
+  if (!arcticTotals.has(key)) return
+  activity.set(key, { state: 'bringing back from arctic', since: Date.now() })
+  try {
+    while (file.collections[collection] && file.collections[collection].arcticAfterDays === undefined && (await returnBlock(database, collection)));
+  } finally {
+    activity.delete(key)
+  }
+}
+
+/**
+ * Gives the disk back what moved-out blocks took. VACUUM only cuts free pages off the end of a table,
+ * and the blocks still here sit there, so when they fill less than half of it they are written again first.
+ */
+async function shrink(conn: postgres.ReservedSql<{}>, database: string) {
+  const cold = coldTable(database)
+  await conn.unsafe(`SET vacuum_cost_delay = '2ms'; SET vacuum_cost_limit = 200`)
+  await conn.unsafe(`VACUUM ${cold}`)
+  const [{ live, size }] = await conn.unsafe<{ live: number; size: number }[]>(
+    `SELECT coalesce(sum(pg_column_size(payload) + pg_column_size(ids) + pg_column_size(keys) + pg_column_size(masks)), 0)::float8 AS live,
+       pg_table_size($1::regclass)::float8 AS size FROM ONLY ${cold}`, [cold])
+  if (live * 2 < size) {
+    const blocks = await conn.unsafe<{ id: string }[]>(`SELECT id FROM ONLY ${cold} ORDER BY id DESC`)
+    for (const { id } of blocks) {
+      const t0 = performance.now()
+      await conn.unsafe(`UPDATE ONLY ${cold} SET payload = payload || ''::bytea, ids = ids || '{}'::bigint[], keys = keys || '{}'::bigint[], masks = masks || '{}'::bigint[] WHERE id = $1`, [id])
+      await sleep(Math.max(5, performance.now() - t0))
+    }
+    await conn.unsafe(`VACUUM ${cold}`)
+  }
+  await reindex(conn, database, '_ezbase_cold')
+  await conn.unsafe(`VACUUM (ANALYZE) ${arcticTable(database)}`)
+  await conn.unsafe(`ANALYZE ${cold}`)
+}
+
+let settling: Promise<void> | null = null
+
+/** Settles rows saved over arctic copies, soon, once for however many saves ask. */
+export function settleSoon() {
+  settling ??= sleep(1000)
+    .then(settle)
+    .catch((error) => error instanceof DestinationUnreachable || console.error('ezbase: settling arctic rows failed:', error))
+    .then(() => { settling = null })
+}
+
+/** Gives rows saved hot over an arctic copy their own `created` back and takes the copy out of its block. Tried again every tick while the destination is away. */
+async function settle() {
+  if (!arcticDatabases.size || !destinationSet()) return
+  for (;;) {
+    const rows = await sql.unsafe<{ database: string; collection: string; ids: string[] }[]>(
+      `SELECT database, collection, array_agg(id) AS ids FROM (SELECT * FROM ${UNSETTLED} LIMIT ${SETTLE_ROWS}) some GROUP BY 1, 2`)
+    if (!rows.length) return
+    for (const { database, collection, ids } of rows) {
+      await recall(database, collection, ids)
+      const hot = qualifiedTableName(database, collection)
+      await sql.begin(async (tx) => {
+        await tx.unsafe(`DELETE FROM ${UNSETTLED} WHERE database = $1 AND collection = $2 AND id = ANY($3::text[])`, [database, collection, ids])
+        // A block that came back to the block table in the meantime still holds its copy.
+        const saved = await tx.unsafe<{ id: string }[]>(`SELECT id FROM ${hot} WHERE id = ANY($1::text[]) ORDER BY id FOR UPDATE`, [ids])
+        const copies = await takeCold(tx, database, collection, saved.map((row) => row.id), 'remove')
+        for (const { id, created_at } of copies) {
+          if (created_at !== undefined) await tx.unsafe(`UPDATE ${hot} SET created_at = least(created_at, $2) WHERE id = $1`, [id, created_at])
+        }
+      })
+    }
+    if (rows.reduce((sum, row) => sum + row.ids.length, 0) < SETTLE_ROWS) return
+  }
+}
+
+/** Deletes objects no block points at, once no transaction is left that could still be reading them. */
+async function sweep() {
+  if (!destinationSet()) return
+  const [table] = await sql`SELECT to_regclass(${OBJECTS}) AS name`
+  if (!table.name) return
+  const unused = await sql.unsafe<{ object: string }[]>(
+    `SELECT object FROM ${OBJECTS} WHERE since < now() - interval '10 minutes'
+       AND since < coalesce((SELECT min(xact_start) FROM pg_stat_activity WHERE datname = current_database() AND pid <> pg_backend_pid()), now())`)
+  for (const { object } of unused) {
+    await deleteObject(object)
+    await sql.unsafe(`DELETE FROM ${OBJECTS} WHERE object = $1`, [object])
+  }
+}
+
+/** Lists a database's arctic objects as unused, in the transaction that drops the database. */
+export async function abandonArctic(tx: Tx, database: string) {
+  if (!arcticDatabases.has(database)) return
+  await tx.unsafe(`INSERT INTO ${OBJECTS} (object) SELECT object FROM ${arcticTable(database)}`)
+  await tx.unsafe(`DELETE FROM ${UNSETTLED} WHERE database = $1`, [database])
+}
+
+export async function arcticInUse(): Promise<boolean> {
+  await refreshTotals()
+  return arcticTotals.size > 0
+}
+
+/** Work on one collection that may need the destination: without it, the collection waits and the others go on. */
+async function trying(key: string, work: () => Promise<void>) {
+  const before = activity.get(key)?.state
+  try {
+    await work()
+    if (before === UNREACHABLE && activity.get(key)?.state === UNREACHABLE) activity.delete(key)
+  } catch (error) {
+    if (!(error instanceof DestinationUnreachable)) throw error
+    if (before !== UNREACHABLE) console.warn(`ezbase: ${key}: ${error.message}; trying again every ${TICK_MS / 1000} seconds`)
+    activity.set(key, { state: UNREACHABLE, since: Date.now() })
+  }
+}
+
 async function tick() {
   await refreshTotals()
   if (!present) return
   const now = Date.now()
   for (const key of [...totals.keys()]) {
     const [database, collection] = key.split('/')
-    if (!file.collections[collection]) await thaw(database, collection)
+    if (!file.collections[collection]) await trying(key, () => thaw(database, collection))
   }
   for (const { database, collection } of await collectionTables()) {
     const entry = file.collections[collection]
     if (!entry) continue
     if (now - (declaredSince.get(collection) ?? now) < GRACE_MS) continue
     const key = keyOf(database, collection)
-    if (now - (lastPass.get(key) ?? 0) < PASS_EVERY_MS) continue
-    await archive(database, collection, entry.afterDays)
+    const due = now - (lastPass.get(key) ?? 0) >= PASS_EVERY_MS
+    const waiting = ['destination unreachable', 'waiting for destination'].includes(activity.get(key)?.state ?? '')
+    if (due) await archive(database, collection, entry.afterDays)
+    if (entry.arcticAfterDays === undefined) await trying(key, () => bringBack(database, collection))
+    else if (due || waiting) await trying(key, () => moveOut(database, collection, entry.arcticAfterDays!))
   }
+  await trying('arctic', async () => {
+    await settle()
+    await sweep()
+  })
 }
 
-function kick() {
+export function kick() {
   lastPass.clear()
   chain = chain.then(tick).catch((error) => console.error('ezbase: cold storage pass failed:', error))
 }
@@ -2099,6 +2634,8 @@ export async function initCold() {
   // Rows declared before this process started have been cold-aware in every earlier process.
   for (const name of declaredSince.keys()) declaredSince.set(name, 0)
   for (const database of await coldDatabases()) await ensureColdTable(database)
+  await loadDestination()
+  await buildArcticFilters()
   buildFilters().catch((error) => console.error('ezbase: reading cold block keys failed:', error))
   await refreshTotals()
   const count = Object.keys(file.collections).length
@@ -2140,8 +2677,11 @@ export type ColdStatus = {
   database: string
   collection: string
   afterDays: number | null
+  arcticAfterDays: number | null
   hot: { rows: number; bytes: number }
   cold: Totals
+  /** Rows at the destination: `bytes` is what they still take here, `objectBytes` what they take there. */
+  arctic: (Totals & { objectBytes: number }) | null
   conflicts: Conflicts
   state: Activity['state'] | null
   lastPass: number | null
@@ -2154,13 +2694,17 @@ export async function coldStatus(database: string, collection: string): Promise<
     SELECT greatest(c.reltuples, 0)::bigint AS rows, pg_total_relation_size(c.oid) AS bytes
     FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
     WHERE n.nspname = ${`db_${database}`} AND c.relname = ${`col_${collection}`}`
-  const cold = totals.get(key) ?? { blocks: 0, rows: 0, bytes: 0, rawBytes: 0 }
+  const all = totals.get(key) ?? { blocks: 0, rows: 0, bytes: 0, rawBytes: 0 }
+  const arctic = arcticTotals.get(key) ?? null
+  const without = (name: keyof Totals) => Math.max(0, all[name] - (arctic?.[name] ?? 0))
   return {
     database,
     collection,
     afterDays: present ? file.collections[collection]?.afterDays ?? null : null,
     hot: { rows: Number(hot?.rows ?? 0), bytes: Number(hot?.bytes ?? 0) },
-    cold: { ...cold },
+    arcticAfterDays: present ? file.collections[collection]?.arcticAfterDays ?? null : null,
+    cold: { blocks: without('blocks'), rows: without('rows'), bytes: without('bytes'), rawBytes: without('rawBytes') },
+    arctic,
     conflicts: { ...(conflicts.get(key) ?? { rows: 0, last: null }) },
     state: activity.get(key)?.state ?? null,
     lastPass: lastPass.get(key) ?? null,
