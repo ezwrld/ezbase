@@ -15,7 +15,11 @@ export type Destination = {
 }
 
 /** A read or a move needed the destination and could not get what it asked for. */
-export class DestinationUnreachable extends Error {}
+export class DestinationUnreachable extends Error {
+  constructor(message: string, readonly down = true) {
+    super(message)
+  }
+}
 
 const TIMEOUT = 10_000
 /** After a failure every request fails at once for this long, so a dead server costs one wait and not one per read. */
@@ -116,7 +120,7 @@ async function send(to: Destination, through: S3Client, method: 'GET' | 'PUT' | 
   }
   if (!response.ok && !(method === 'DELETE' && response.status === 404)) {
     const code = /<Code>(\w+)<\/Code>/.exec(new TextDecoder().decode(bytes))?.[1]
-    throw new DestinationUnreachable(`The destination at ${to.endpoint} answered ${response.status}${code ? ` ${code}` : ''} to ${method} ${key}`)
+    throw new DestinationUnreachable(`The destination at ${to.endpoint} answered ${response.status}${code ? ` ${code}` : ''} to ${method} ${key}`, response.status >= 500)
   }
   if (!ranged) return bytes
   const part = response.status === 206 ? bytes : bytes.subarray(from, end)
@@ -133,7 +137,7 @@ async function request(method: 'GET' | 'PUT' | 'DELETE', key: string, sent?: Sen
     if (used === destination) failure = null
     return bytes
   } catch (error) {
-    if (used === destination) failure = { until: Date.now() + REST_AFTER_FAILURE, message: (error as Error).message }
+    if (used === destination && (error as DestinationUnreachable).down) failure = { until: Date.now() + REST_AFTER_FAILURE, message: (error as Error).message }
     throw error
   }
 }
