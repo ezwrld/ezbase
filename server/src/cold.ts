@@ -8,7 +8,7 @@ import {
 } from './coldblocks.js'
 import { jsonPath, qualifiedTableName, schemaName, sql, validateCollectionName, validateDatabaseName } from './db.js'
 import { getDeclaredIndexes } from './indexes.js'
-import { isSubquery, parseSubquery, wherePredicates, type SubqueryAccess, type WhereClause } from './query.js'
+import { isSubquery, parseSubquery, type SubqueryAccess, type WhereClause } from './query.js'
 import type { AppliedFilter } from './rules.js'
 
 /**
@@ -79,9 +79,6 @@ const activity = new Map<string, Activity>()
 let chain: Promise<void> = Promise.resolve()
 
 const keyOf = (database: string, collection: string) => `${database}/${collection}`
-
-/** 64-bit hash of a text expression, computed by Postgres on both the write and the read side. */
-const h = (expr: string) => `('x' || substr(md5(${expr}), 1, 16))::bit(64)::bigint`
 
 function coldTable(database: string): string {
   return `${schemaName(database)}."_ezbase_cold"`
@@ -816,16 +813,33 @@ export async function takeCold(
     if (!left) await tx.unsafe(`DELETE FROM ${coldTable(database)} WHERE id = $1`, [block.id])
     for (const line of taken) found.push(parseLine(line))
     if (mode === 'thaw') {
-      const inserted = await tx.unsafe(
-        `INSERT INTO ${qualifiedTableName(database, collection)} (id, data, created_at, updated_at)
-         ${LINES_TO_ROWS} ON CONFLICT (id) DO NOTHING`,
-        lineParams(taken)
-      )
-      await recordConflicts(tx, database, collection, taken.length - inserted.count)
+      await recordConflicts(tx, database, collection, await countConflicts(tx, database, collection, taken))
+      await insertHot(tx, database, collection, taken)
     }
     adjustTotals(database, collection, left ? 0 : -1, -taken.length)
   }
   return found
+}
+
+/**
+ * Cold rows back into the hot table, where a hot copy wins. A save that replaced a cold row, and has not taken its cold
+ * copy yet, gave the hot copy a new created; it gets its own back.
+ */
+function insertHot(tx: Tx, database: string, collection: string, lines: string[]) {
+  return tx.unsafe(
+    `INSERT INTO ${qualifiedTableName(database, collection)} AS hot (id, data, created_at, updated_at) ${LINES_TO_ROWS}
+     ON CONFLICT (id) DO UPDATE SET created_at = EXCLUDED.created_at WHERE hot.created_at > EXCLUDED.created_at`,
+    lineParams(lines)
+  )
+}
+
+/** How many of these cold rows are also hot with other contents; a row a restore has just copied back is the same row. */
+async function countConflicts(q: Tx | typeof sql, database: string, collection: string, lines: string[]): Promise<number> {
+  const [ids, , , updated] = lineParams(lines)
+  const [{ conflicts }] = await q.unsafe<{ conflicts: number }[]>(
+    `SELECT count(*)::int AS conflicts FROM unnest($1::text[], $2::bigint[]) AS block(id, updated_at)
+     JOIN ${qualifiedTableName(database, collection)} AS hot ON hot.id = block.id AND hot.updated_at <> block.updated_at`, [ids, updated])
+  return conflicts
 }
 
 /** Cold rows by id, without changing anything, unpacking only the pieces that hold them. */
@@ -1009,23 +1023,19 @@ async function hasColdTable(database: string, q: Tx | typeof sql = sql): Promise
  * other contents keeps them, the newer ones: every write lands hot. Returns null when no blocks are left.
  */
 async function thawBlock(database: string, collection: string): Promise<{ rows: number; conflicts: number } | null> {
-  const hot = qualifiedTableName(database, collection)
   const cold = coldTable(database)
   let t0 = performance.now()
   const [block] = await sql.unsafe<(BlockHead & { payload: Buffer })[]>(
     `SELECT ${HEAD_COLUMNS}, payload FROM ${cold} WHERE collection = $1 ORDER BY id LIMIT 1`, [collection])
   if (!block) return null
   const lines = openBlock(block)
-  const [ids, , , updated] = lineParams(lines)
-  const [{ conflicts }] = await sql.unsafe<{ conflicts: number }[]>(
-    `SELECT count(*)::int AS conflicts FROM unnest($1::text[], $2::bigint[]) AS block(id, updated_at)
-     JOIN ${hot} AS hot ON hot.id = block.id AND hot.updated_at <> block.updated_at`, [ids, updated])
+  const conflicts = await countConflicts(sql, database, collection, lines)
   for (let start = 0; start < lines.length; start += THAW_ROWS) {
     const unchanged = await sql.begin(async (tx) => {
       // A save or delete of a cold row rewrites its block; what was read of it is then out of date.
       const [held] = await tx.unsafe(`SELECT 1 FROM ${cold} WHERE id = $1 AND checksum = $2 FOR UPDATE`, [block.id, block.checksum])
       if (!held) return false
-      await tx.unsafe(`INSERT INTO ${hot} (id, data, created_at, updated_at) ${LINES_TO_ROWS} ON CONFLICT (id) DO NOTHING`, lineParams(lines.slice(start, start + THAW_ROWS)))
+      await insertHot(tx, database, collection, lines.slice(start, start + THAW_ROWS))
       if (start + THAW_ROWS >= lines.length) {
         await tx.unsafe(`DELETE FROM ${cold} WHERE id = $1`, [block.id])
         await recordConflicts(tx, database, collection, conflicts)
@@ -1940,8 +1950,7 @@ async function archive(database: string, collection: string, afterDays: number) 
   if (moved) {
     console.log(`ezbase: archived ${moved} rows of ${database}.${collection}`)
     // The moved rows' space is vacuumed here, before the next collection starts, at autovacuum's pace.
-    // Unthrottled, or overlapping the autovacuums of several
-    // freshly archived tables, the write-back held every commit behind it.
+    // Unthrottled, or overlapping the autovacuums of several freshly archived tables, the write-back held every commit behind it.
     await maintenance(async (conn) => {
       await conn.unsafe(`SET vacuum_cost_delay = '2ms'; SET vacuum_cost_limit = 200`)
       await conn.unsafe(`VACUUM (ANALYZE) ${qualifiedTableName(database, collection)}`)
