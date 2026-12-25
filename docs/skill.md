@@ -348,9 +348,21 @@ realtime. Cold reads are slower; hot reads and writes are not.
   `afterDays` ago. It applies to that collection in every database.
 - Packing a collection needs a declared `{ "orderedBy": "created" }` index
   (`GET /api/cold` shows `waiting for index` until it exists).
-- Rows move a few thousand at a time, each block in one transaction (insert
-  the block, delete the hot rows), so a crash loses or duplicates nothing.
+- Rows are packed a few thousand at a time, each block in one transaction
+  (insert the block, delete the hot rows). Bringing them back commits 256 rows
+  at a time and deletes the block with its last rows. A crash in either
+  direction loses nothing, and reads never show a row twice.
+  A pass runs once a week of rows is due, and packs them sorted by the
+  collection's most-declared `equals` field, so one game's rows share a few
+  blocks.
+- Packing works about 3% of the time and bringing rows back a tenth of it, and
+  both pause while Postgres vacuums the collection. A large collection's first
+  pass takes hours. Start it away from restarts and bulk writes.
 - Updating, replacing, or deleting a cold row brings it back hot first.
+- A row found both hot and cold (left by an interrupted restore on 1.27/1.28)
+  reads as its hot copy, the newer one, in every read and backup; deleting it
+  removes both copies; a restore to hot keeps the hot copy and counts it in
+  `GET /api/cold` → `conflicts: { rows, last }`, which survives restarts.
 - Taking a collection out of the file (or `PUT /api/cold/collections/:col`
   with `{ "afterDays": null }`) brings its rows back hot. `{ "collections": {} }`
   brings every row back hot. Without a `cold.json`, nothing moves.
@@ -359,11 +371,20 @@ realtime. Cold reads are slower; hot reads and writes are not.
 - Blocks list every value of the fields your `indexes.json` queries with
   `equals`, so `where('gameId', '==', x)` reads only blocks that hold `x`, and
   record the min/max of declared `orderedBy` fields, so an ordered read with a
-  limit stops at the blocks that can still change its page. A read that must
-  see every row (an aggregate over the whole collection) unpacks every block.
-- A read unpacks about 4,096 rows per block (~50 ms each). One read may unpack at most a quarter of the free disk; past that it returns 400 asking for a narrower `where`. Aggregates get 100 ms more timeout per cold block.
+  limit stops at the blocks that can still change its page.
+- A block holds about 4,096 rows in pieces of about 64, each compressed on its
+  own, and records which pieces hold each value, so a read unpacks only the
+  pieces its rows are in; a get by id unpacks one. A read that must see every
+  row (an aggregate over the whole collection) unpacks everything.
+- Blocks written by 1.27 or 1.28 have no pieces: a read unpacks them whole
+  until the background repack, or a write to one of their rows, rewrites them.
+- A read whose pinned `equals` values were never archived, and a new row,
+  delete or miss whose id was never archived, costs what it costs without
+  cold storage: the server keeps a filter of every block's values and ids
+  (built at boot, a few seconds and tens of MB for 30M cold rows).
+- One read may unpack at most a quarter of the free disk; past that it returns 400 asking for a narrower `where`. Aggregates get 100 ms more timeout per cold block.
 - `Server-Timing` on a read of a collection with cold rows adds
-  `cold;dur=…;desc="N blocks, M rows"`.
+  `cold;dur=…;desc="N blocks, M rows, P pieces"`: what it unpacked.
 
 ```bash
 curl -s -H "Authorization: Bearer $EZBASE_ADMIN_KEY" $EZBASE_URL/api/cold
@@ -1061,7 +1082,7 @@ Upload request: `POST` with `multipart/form-data`, field name `file`. Returns `F
 
 | Method | Path | Description |
 |--------|------|-------------|
-| GET | `/cold` | `cold.json`, writable flag, and every declared or cold-holding collection: hot rows/bytes, cold rows/blocks/bytes, state (`archiving`, `restoring`, `rekeying`, `waiting for index`, `paused: disk full`) |
+| GET | `/cold` | `cold.json`, writable flag, and every declared or cold-holding collection: hot rows/bytes, cold rows/blocks/bytes, `conflicts` (rows a restore to hot found already hot, and when), state (`archiving`, `restoring`, `rekeying`, `waiting for index`, `paused: disk full`) |
 | PUT | `/cold` | Replace `cold.json` (409 if read-only); `{ "collections": {} }` brings every row back hot |
 | PUT | `/cold/collections/:col` | `{ "afterDays": n }` or `{ "afterDays": null }` (back hot) |
 

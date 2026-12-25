@@ -2,7 +2,7 @@ import type { Context } from 'hono'
 import { Hono } from 'hono'
 import { streamSSE } from 'hono/streaming'
 import { keepAlive } from './sse.js'
-import { sql, collectionExists, ensureCollection, qualifiedTable, clearDatabaseCaches } from './db.js'
+import { sql, collectionExists, ensureCollection, qualifiedTable, qualifiedTableName, clearDatabaseCaches } from './db.js'
 import { generateId } from './id.js'
 import {
   summarizePlan,
@@ -33,6 +33,7 @@ import {
   deleteColdWhere,
   forgetDatabase,
   getColdFile,
+  mayBeCold,
   readDoc,
   takeCold,
   writeColdCollection,
@@ -163,9 +164,11 @@ async function runReported(c: Context, target: QueryTarget, query: string, param
   return rows
 }
 
+const wantsPlan = (c: Context) => c.get('role') === 'admin' && !!c.req.header('x-ezbase-explain')
+
 /** An admin's X-Ezbase-Explain: the real plan, run on the same connection as the query. */
 async function explainInto(c: Context, exec: (query: string, params: unknown[]) => Promise<any[]>, query: string, params: unknown[]) {
-  if ((c.get('role') || 'anonymous') !== 'admin' || !c.req.header('x-ezbase-explain')) return
+  if (!wantsPlan(c)) return
   const [{ 'QUERY PLAN': plan }] = await exec(`EXPLAIN (ANALYZE, FORMAT JSON) ${query}`, params)
   c.header('X-Ezbase-Plan', summarizePlan(plan[0]))
 }
@@ -173,7 +176,7 @@ async function explainInto(c: Context, exec: (query: string, params: unknown[]) 
 /** Headers for a read that went through cold storage: total database time, and what cold blocks it read. */
 function reportCold(c: Context, target: QueryTarget, ms: number, cold: ColdInfo) {
   c.header('X-Ezbase-Index', target.index)
-  c.header('Server-Timing', `db;dur=${ms.toFixed(1)}, cold;dur=${cold.ms.toFixed(1)};desc="${cold.blocks} blocks, ${cold.rows} rows"`)
+  c.header('Server-Timing', `db;dur=${ms.toFixed(1)}, cold;dur=${cold.ms.toFixed(1)};desc="${cold.blocks} blocks, ${cold.rows} rows, ${cold.pieces} pieces"`)
   recordUnserved(target.database, target.collection, target.unserved, ms)
 }
 
@@ -436,6 +439,8 @@ function collectionRoutes(getDatabase: (c: Context) => string) {
               order: listOrder(orderBy, order),
               limit: limitRows,
               offset: pageEnd(offsetParam, 0),
+              projected: fields !== undefined,
+              explain: false,
               top: () => prepareQuery(database, collection, whereParam, orderBy, order, String(pageEnd(offsetParam, limitRows!)), docFilters, undefined, undefined, subqueries, true),
             },
             build,
@@ -602,12 +607,13 @@ function collectionRoutes(getDatabase: (c: Context) => string) {
     let build: (sources?: Map<string, string>) => ReturnType<typeof prepareQuery>
     let scopes: ReturnType<typeof coldScopes>
     let subqueries: SubqueryAccess
+    let fields: string[] | undefined
     try {
       const wheres = parseWhere(c.req.query('where'))
       const resolved = await resolveSubqueries(c, database, wheres)
       if (!resolved.ok) return resolved.response
       subqueries = resolved.subqueries
-      const fields = parseFields(c.req.query('fields'))
+      fields = parseFields(c.req.query('fields'))
       build = (sources) => prepareQuery(
         database,
         collection,
@@ -654,6 +660,8 @@ function collectionRoutes(getDatabase: (c: Context) => string) {
           order: listOrder(c.req.query('orderBy'), c.req.query('order')),
           limit: limitRows,
           offset: pageEnd(c.req.query('offset'), 0),
+          projected: fields !== undefined,
+          explain: wantsPlan(c),
           top: () => prepareQuery(database, collection, c.req.query('where'), c.req.query('orderBy'), c.req.query('order'), String(pageEnd(c.req.query('offset'), limitRows!)), docFilters, undefined, undefined, subqueries, true),
         },
         build,
@@ -803,18 +811,15 @@ function collectionRoutes(getDatabase: (c: Context) => string) {
       DO UPDATE SET data = EXCLUDED.data, updated_at = EXCLUDED.updated_at
       RETURNING *, (xmax = 0) AS is_new
     `
-    // A new row on a collection with cold rows may replace a cold one: checked before commit, so
-    // no reader sees both, and after the insert, so a row archived while it waited is found.
-    const rows = !coldEnabled(database, collection)
-      ? await upsert(sql)
-      : await sql.begin(async (trx) => {
-          const tx = trx as unknown as typeof sql
-          const inserted = await upsert(tx)
-          if (!inserted[0].is_new) return inserted
-          const [cold] = await takeCold(trx, database, collection, [id], 'remove')
-          if (!cold) return inserted
-          return tx`UPDATE ${table} SET created_at = ${cold.created_at} WHERE id = ${id} RETURNING *, false AS is_new`
-        })
+    // A new row on a collection with cold rows may replace a cold one. The hot row commits first, so
+    // a restore to hot that holds the block finds it and keeps it instead of waiting on it, and the
+    // cold copy goes after; reads in between already return the hot copy. Updates of hot rows, most
+    // writes, cost nothing extra.
+    let rows = await upsert(sql)
+    if (rows[0].is_new && coldEnabled(database, collection) && mayBeCold(database, collection, id)) {
+      const [cold] = await sql.begin((trx) => takeCold(trx, database, collection, [id], 'remove'))
+      if (cold) rows = await sql`UPDATE ${table} SET created_at = ${cold.created_at} WHERE id = ${id} RETURNING *, false AS is_new`
+    }
 
     const doc = formatDoc(rows[0])
     const type = rows[0].is_new ? 'added' : 'modified'
@@ -873,11 +878,12 @@ function collectionRoutes(getDatabase: (c: Context) => string) {
           RETURNING *
         `
     let rows: Record<string, unknown>[] = await update(sql)
-    // A cold row comes back hot, then takes the update, in one transaction.
-    if (rows.length === 0 && coldEnabled(database, collection)) {
+    // A cold row comes back hot, then takes the update, in one transaction. A restore may have brought
+    // it back since the first try, so the update runs whether or not a cold copy was found.
+    if (rows.length === 0 && coldEnabled(database, collection) && mayBeCold(database, collection, id)) {
       rows = await sql.begin(async (trx) => {
-        const thawed = await takeCold(trx, database, collection, [id], 'thaw')
-        return thawed.length ? [...(await update(trx as unknown as typeof sql))] : []
+        await takeCold(trx, database, collection, [id], 'thaw')
+        return [...(await update(trx as unknown as typeof sql))]
       })
     }
 
@@ -936,8 +942,10 @@ function collectionRoutes(getDatabase: (c: Context) => string) {
           return [query.slice(query.indexOf(' WHERE ') + 7)]
         })
         const { query, params } = prepareDelete(database, collection, wheres, subqueries, cold.sources)
-        const hot = await tx.unsafe(query, params as any[])
-        return hot.count + cold.removed
+        const hot = (await tx.unsafe<{ id: string }[]>(`${query} RETURNING id`, params as any[])).map((row) => row.id)
+        // A row deleted hot that also had a cold copy loses that copy too.
+        const copies = await takeCold(tx, database, collection, hot, 'remove')
+        return new Set([...hot, ...cold.removed, ...copies.map((row) => row.id)]).size
       })
     } else {
       deleted = (await sql.unsafe(prepared.query, prepared.params as any[])).count
@@ -969,20 +977,22 @@ function collectionRoutes(getDatabase: (c: Context) => string) {
       }
     }
 
-    const rows = await sql`
-      DELETE FROM ${table} WHERE id = ${id}
-      RETURNING id
-    `
-    if (rows.length === 0 && coldEnabled(database, collection)) {
-      const removed = await sql.begin((trx) => takeCold(trx, database, collection, [id], 'remove'))
-      if (removed.length) rows.push({ id })
+    let deleted = (await sql`DELETE FROM ${table} WHERE id = ${id}`).count
+    // On a collection with cold rows a cold copy goes too: the row's own if it was cold, or one left
+    // behind next to the hot row. The hot row is deleted again because a restore may have brought it
+    // back since; with the cold copy gone, none can.
+    if (coldEnabled(database, collection) && mayBeCold(database, collection, id)) {
+      deleted += await sql.begin(async (trx) => {
+        const cold = await takeCold(trx, database, collection, [id], 'remove')
+        return cold.length + (await trx.unsafe(`DELETE FROM ${qualifiedTableName(database, collection)} WHERE id = $1`, [id])).count
+      })
     }
 
-    if (rows.length === 0) {
+    if (!deleted) {
       return c.json({ error: 'Document not found' }, 404)
     }
 
-    await publishChange({ type: 'removed', id: rows[0].id as string, collection, database })
+    await publishChange({ type: 'removed', id, collection, database })
     return c.json({ success: true })
   })
 
