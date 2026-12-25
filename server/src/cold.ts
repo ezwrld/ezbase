@@ -1864,12 +1864,15 @@ async function rest(database: string, collection: string, t0: number) {
   while (await vacuuming(database, collection)) await sleep(VACUUM_POLL_MS)
 }
 
+/** Read from the lock VACUUM holds: Postgres shows autovacuum's progress only to a role that may read every session's statistics. */
 async function vacuuming(database: string, collection: string): Promise<boolean> {
   const tables = [qualifiedTableName(database, collection), coldTable(database)]
   const rows = await sql`
-    SELECT 1 FROM pg_stat_progress_vacuum v
-    JOIN pg_class c ON v.relid IN (c.oid, c.reltoastrelid)
-    WHERE c.oid = ANY(${tables}::regclass[]) LIMIT 1`
+    SELECT 1 FROM pg_locks l
+    JOIN pg_class c ON l.relation IN (c.oid, c.reltoastrelid)
+    WHERE c.oid = ANY(${tables}::regclass[])
+      AND l.database = (SELECT oid FROM pg_database WHERE datname = current_database())
+      AND l.mode = 'ShareUpdateExclusiveLock' AND l.granted LIMIT 1`
   return rows.length > 0
 }
 
