@@ -13,6 +13,95 @@ Pin a release tag (`ghcr.io/ezwrld/ezbase:1.17`) to control when you take upgrad
 
 ---
 
+## v1.29 — 2026-12-24
+
+A read of old rows unpacks only the small pieces its rows are in, where 1.27 and 1.28 unpacked whole blocks of 4,096. Turning cold storage off held up no save over 500 ms under a heavy write burst; turning it on still held up some (see Measured). Cold storage is still off until an instance's `cold.json` asks for it.
+
+### Fixed
+- **Cold reads unpacked whole blocks.** 1.27 and 1.28 unzipped and parsed all 4,096 rows of every block that might hold a match, so reading one old row cost as much as reading 4,096. A block is now stored as pieces of about 64 rows, each compressed on its own against one 32 KB dictionary the block's pieces share. The block records which pieces hold each declared `equals` value, and each piece's range of `created`, `updated` and declared `orderedBy` values. A read unpacks the pieces its rows are in, starting with the ones that sort first, and stops when no other piece can change the page. A get by id unpacks one piece.
+- **Cold list reads went through a temporary table.** A list read that filters and orders on strings, booleans and whole numbers is now merged with the hot rows in the server. Every other read, and every aggregate, still goes through Postgres.
+- **Turning cold storage on or off holds up fewer saves.** On a copy of Aura's data under the write burst that follows a restart of their database, an early 1.29 build held 10,809 saves for 0.5–3 s in 15 minutes, against none with cold storage off. Each pause was a WAL fsync waiting behind other disk writes, with every save queued behind it. What changed:
+  - Moving rows, in either direction, runs a tenth of the time.
+  - Bringing rows back commits 256 at a time. One commit per block wrote about 9.4 MB of WAL at once and held 1,984 of 722,041 saves for 0.5–1.5 s.
+  - Moving rows waits while Postgres vacuums the collection or its blocks.
+  - VACUUM, REINDEX and ANALYZE after a pass run on their own connection at autovacuum's pace, one collection at a time. On the shared pool, saves queued 18–97 s behind a REINDEX.
+  - The block table's GIN indexes have no pending list (`fastupdate = off`). Cleaning it held up one insert in every few thousand for 2–3 s.
+  - A save commits the hot row first, and only a new row then looks for a cold copy. The other order could deadlock with a restore and return a 500.
+- **A row both hot and cold.** An interrupted restore on 1.27 or 1.28 could leave a row in a block and in the hot table, and reads returned it twice. Reads, aggregates and backups now use the hot copy, which is the newer one. Deleting the row removes both, and a restore keeps the hot copy and counts it.
+- **Reads and saves that touch no old row** run exactly the hot query. The server keeps a filter of every cold row's id and declared values in memory, so it knows without asking that a game was never archived.
+
+### Measured
+4,150 of Aura's logged reads on a copy of their data (47.8M rows), median of 10 warm calls each, 1.28 with every row hot → 1.29 with rows older than 30 days cold. Every response held the same rows in the same order, apart from rows that tie on the order field.
+
+| | p50 | p95 | slowest |
+|---|---|---|---|
+| reads touching no old rows (1,060) | 0.42 → 0.42 ms | 7.8 → 6.8 ms | 61 → 51 ms |
+| reads touching old rows (3,090) | 0.46 → 1.27 ms | 7.0 → 6.0 ms | 102 → 66 ms |
+
+Saves while cold storage was turned on and off for the copy's 15.6M `market_quotes`, 7.8M of them old enough to pack, under the write burst that follows a restart of Aura's database. Every save returned 200.
+
+| | saves | over 500 ms | slowest |
+|---|---|---|---|
+| cold storage never on | 1,076,485 | 0 | 261 ms |
+| turning off | 1,706,926 | 0 | 244 ms |
+| turning on, stopped after 31 minutes | 1,575,277 | 551 | 1,016 ms |
+
+The slowest read that touched old rows took 532 ms while cold storage was being turned off and 3,130 ms while it was being turned on.
+
+| disk per row of `market_quotes` | data | indexes | total |
+|---|---|---|---|
+| hot | 1,532 bytes | 393 bytes | 1,925 bytes |
+| cold | 62 bytes | 42 bytes | 105 bytes |
+
+### Added
+- `conflicts: { rows, last }` per collection in `GET /api/cold`: rows a restore found already hot with a different version, and when. It survives restarts.
+- `Server-Timing` on a cold list read or aggregate adds the pieces opened: `cold;dur=…;desc="N blocks, M rows, P pieces"`.
+
+### Upgrade considerations
+- Nothing turns cold storage on. Without `/data/cold.json` no row moves.
+- **Turning it on can hold up saves for about a second at a time** on an instance under heavy writes. At the steady rate after the burst, packing on an earlier 1.29 build held up none of 145,596 saves (slowest 124 ms), so turn it on away from restarts and bulk writes. Packing leaves many changed pages for the kernel to write, and when it writes hundreds of megabytes at once, commits wait behind it.
+- **Blocks written by 1.27 or 1.28 stay readable.** They have no pieces, so a read unpacks them whole, as before. ezbase repacks them in the background once the collection's `{ "orderedBy": "created" }` index is built (`GET /api/cold` shows `rekeying`), and repacks one at once when a row in it is written.
+- **1.27 and 1.28 cannot read blocks written by 1.29.** To go back to one of them, bring every row back hot first and wait for `cold.rows` 0.
+- On an instance that already holds cold rows, the first boot adds two columns to `_ezbase_cold`, creates `_ezbase_cold_conflicts`, turns off `fastupdate` on the block table's GIN indexes and flushes their pending lists. That takes seconds.
+- **Packing does not shrink the table's file.** Postgres reuses the freed space for new rows, so the file stops growing. The collection's indexes are rebuilt smaller, which does give disk back. On the copy, `market_quotes` kept its 24 GB file and its indexes went from 6.2 GB to 2.7 GB.
+- Moving rows is slower than on 1.28, so saves keep going. On the copy, packing 7.8M rows took 65 minutes and the VACUUM and index rebuild after it 4; bringing them back took 84.
+- Reads of old rows cost more at the median: a get by id went from 0.3 to 0.6 ms. A block's rows are sorted by the collection's most-declared `equals` field, so reads by another field open more pieces: old quotes by `marketId` went from 5.5 to 9.2 ms, and from 2.7 to 10.9 ms when some of the rows were still hot. An hour of old rows by `created` range went from 15.8 to 27 ms, 66 ms at the slowest.
+- While rows are being brought back, `GET /collections/:col/stats` can count up to 4,096 of them twice. Lists and aggregates count each row once.
+
+### Agent prompt
+```
+Update this project to ezbase 1.29 (image ghcr.io/ezwrld/ezbase:1.29). GET {ezbase}/api/health must report "1.29". The SDK is unchanged; nothing to change in the app or rules.json.
+If GET {ezbase}/api/cold shows cold rows from 1.27 or 1.28, they stay readable and are repacked in the background ("rekeying"). Don't go back to an older image once 1.29 has run: bring every row back hot first (UNDO below).
+
+Rows only go cold if you do the steps below. Do them only if the person running this project asked for cold storage: on dev first, and on production only with their separate go.
+market_quotes and 30 days are the example; replace them with this project's collection and age.
+
+TURN ON
+1. Take a backup, and write down the row count: GET $EZBASE/api/collections/market_quotes/stats -> count.
+2. indexes.json must declare {"orderedBy": "created"} for the collection, and GET $EZBASE/api/collections/market_quotes/indexes must show it built.
+3. curl -X PUT -H "Authorization: Bearer $ADMIN_KEY" -H 'Content-Type: application/json' \
+     $EZBASE/api/cold/collections/market_quotes -d '{"afterDays": 30}'
+   If /data/cold.json is mounted read-only the call returns 409; edit the mounted file instead.
+
+WATCH
+- curl -s -H "Authorization: Bearer $ADMIN_KEY" $EZBASE/api/cold
+  state goes to "archiving", then null when the pass is done. cold.rows rises as rows are packed.
+  "waiting for index" means step 2 is not done. "paused: disk full" means free some disk.
+  cold.rows stands still while Postgres vacuums the collection; that is expected. After the pass, a VACUUM and an index rebuild run for a few more minutes.
+- Compare save and read times with the hour before. If they are worse than you can accept, undo.
+- A restart is safe at any point; the pass carries on where it stopped.
+- Queries need no change. Server-Timing shows cold;desc="N blocks, M rows, P pieces" when a read opened cold rows.
+- When it finishes, /stats count must equal the count from step 1 plus rows created and minus rows deleted since.
+
+UNDO
+- curl -X PUT -H "Authorization: Bearer $ADMIN_KEY" -H 'Content-Type: application/json' \
+    $EZBASE/api/cold/collections/market_quotes -d '{"afterDays": null}'
+  state shows "restoring" until cold.rows is 0. On a copy of Aura's data 7.8M rows took 84 minutes.
+  Reads stay correct throughout. Before running an older image, wait for cold.rows 0 on every collection.
+```
+
+---
+
 ## v1.28 — 2026-12-08
 
 ANALYZE on a collection of big documents stays under 200 MB, where 1.22 through 1.27 needed 3.5 GB and got Aura prod's ezbase OOM-killed twice, and list reads hold a third to half of the API memory they did.

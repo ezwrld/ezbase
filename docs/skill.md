@@ -356,8 +356,10 @@ realtime. Cold reads are slower; hot reads and writes are not.
   collection's most-declared `equals` field, so one game's rows share a few
   blocks.
 - Moving rows, in either direction, runs a tenth of the time and pauses while
-  Postgres vacuums the collection, so saves are not held up. A large
-  collection's first pass, or bringing it back hot, takes hours.
+  Postgres vacuums the collection. A large collection's first pass can still
+  hold saves up for about a second at a time under heavy writes, so start it
+  away from restarts and bulk writes. It takes an hour or more, as does
+  bringing the collection back hot.
 - Updating, replacing, or deleting a cold row brings it back hot first.
 - A row found both hot and cold (left by an interrupted restore on 1.27/1.28)
   reads as its hot copy, the newer one, in every read and backup; deleting it
