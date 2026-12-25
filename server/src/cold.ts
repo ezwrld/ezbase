@@ -760,7 +760,10 @@ function viaIndex<T extends readonly any[]>(tx: Tx, query: string, params: unkno
   ]).then(([, rows]) => rows as unknown as T)
 }
 
-/** The blocks that may hold these ids, with the positions (from 1) where each could be. */
+/**
+ * The blocks that may hold these ids, with the positions (from 1) where each could be. The collection
+ * test is an expression for the reason in lookupBlocks: 20 ids otherwise read every block's id list.
+ */
 function blocksWith(tx: Tx, database: string, collection: string, ids: string[], columns: string, tail = ''): Promise<(BlockHead & { positions: number[] })[]> {
   const hashes = [...new Set(ids)].map((id) => hash64(`${collection}\x1d${id}`))
   // A call per id unpacks the block's id list each time; past a few ids, one pass over the list is cheaper.
@@ -768,7 +771,7 @@ function blocksWith(tx: Tx, database: string, collection: string, ids: string[],
     ? `SELECT unnest(array_positions(ids, k)) FROM unnest($2::bigint[]) AS k`
     : `SELECT n::int FROM unnest(ids) WITH ORDINALITY AS u(x, n) WHERE x = ANY($2::bigint[])`
   return viaIndex(tx, `SELECT ${columns}, ARRAY(${positions}) AS positions FROM ${coldTable(database)}
-     WHERE collection = $1 AND ids && $2::bigint[] ORDER BY id ${tail}`, [collection, hashes])
+     WHERE (collection || '') = $1 AND ids && $2::bigint[] ORDER BY id ${tail}`, [collection, hashes])
 }
 
 /**
