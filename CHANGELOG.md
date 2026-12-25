@@ -13,9 +13,9 @@ Pin a release tag (`ghcr.io/ezwrld/ezbase:1.17`) to control when you take upgrad
 
 ---
 
-## v1.30 — unreleased
+## v1.31 — unreleased
 
-Rows that cold storage has packed can move on to an S3-compatible bucket, rented or your own, encrypted before they leave. The same queries return the same rows. About 10 bytes per row stay on ezbase's disk, where 1.29 keeps 105. It is off until an admin sets a destination and a collection in `cold.json` asks for it.
+Rows that cold storage has packed can move on to an S3-compatible bucket, rented or your own, encrypted before they leave. The same queries return the same rows. About 10 bytes per row stay on ezbase's disk, where 1.30 keeps 105. It is off until an admin sets a destination and a collection in `cold.json` asks for it.
 
 ### Added
 - **Arctic storage.** `arcticAfterDays` beside `afterDays` in `cold.json` sends a collection's cold blocks to the instance's destination, set once with `PUT /api/cold/destination`. ezbase writes each block, reads it back and compares it before it drops the local copy, so a crash at any point loses no row. A read fetches only the pieces of about 64 rows it needs, by byte range. See `docs/ARCTIC.md`.
@@ -39,18 +39,19 @@ Rows that cold storage has packed can move on to an S3-compatible bucket, rented
 An old row takes 10.5 bytes on ezbase's disk and 51 at the destination, against 105 cold. While all 1,920 blocks moved out under a production write load, lists of the newest 10,000 rows took 59.4 / 69.8 ms, against 60.6 / 71.3 and 59.5 / 67.7 with nothing moving, and saves took 0.7 / 3.3 ms, against 1.0 / 3.5 and 0.7 / 3.1.
 
 ### Upgrade considerations
-- Nothing turns arctic storage on. Without a destination and `arcticAfterDays`, cold storage works as in 1.29, and so does an instance without `cold.json`.
+- Nothing turns arctic storage on. Without a destination and `arcticAfterDays`, cold storage works as in 1.30, and so does an instance without `cold.json`.
 - **Save the key.** It is in the first answer to `PUT /api/cold/destination` and in no later one. If the `/data` volume is lost, the rows that are away can only be read with that key or from an ezbase backup.
 - **A copy of the `/data` volume does not contain the rows that are away.** An ezbase backup does; it fetches every one of them, so it needs the destination and takes as long as the network needs.
 - **ezbase never deletes its objects.** Rows that came back or were deleted stay in the bucket, encrypted, until you delete the instance's folder. If a deleted row must be gone everywhere, bring the collection back, delete the folder and set the destination again for a new key.
-- **1.29 and older cannot read rows that are away.** To go back, bring them back first and wait until `arctic.rows` is 0.
+- **Restoring a backup needs disk space for every old row.** Rows that were away or cold come back hot, at full size: 1,925 bytes each in the measured collection, where 10.5 stay here while they are away. They shrink again only after the new instance has packed and moved them. `gunzip -c backup.tar.gz | wc -c` is a good estimate: 10.5 GB of documents restored to an 8.9 GB table and 2.3 GB of indexes.
+- **1.30 and older cannot read rows that are away.** To go back, bring them back first and wait until `arctic.rows` is 0.
 - Reads of rows that are away cost a network round trip or more. A get by id makes 2 requests. A read across many blocks makes hundreds, so keep `arcticAfterDays` past the age the app lists or aggregates.
-- Moving frees space inside Postgres's files for new rows. The hot table's file keeps its size, as in 1.29.
+- Moving frees space inside Postgres's files for new rows. The hot table's file keeps its size, as in 1.30.
 - A change to the collection's declared `equals` or `orderedBy` fields makes ezbase read every block that is away once more.
 
 ### Agent prompt
 ```
-Update this project to ezbase 1.30 (image ghcr.io/ezwrld/ezbase:1.30). GET {ezbase}/api/health must report "1.30". The SDK is unchanged; nothing to change in the app or rules.json.
+Update this project to ezbase 1.31 (image ghcr.io/ezwrld/ezbase:1.31). GET {ezbase}/api/health must report "1.31". The SDK is unchanged; nothing to change in the app or rules.json.
 Don't go back to an older image while rows are away: bring them back first (UNDO below).
 
 Rows only leave the disk if you do the steps below. Do them only if the person running this project asked for arctic storage and gave you a bucket: on dev first, and on production only with their separate go.
@@ -76,12 +77,54 @@ WATCH
 - Compare the app's save and read times with the hour before. Server-Timing shows arctic;desc="N requests, B bytes" on each read that went to the destination.
 - Check that the app shows an error it can live with when a read of old rows returns 503.
 - Back up with ezbase backups. A snapshot of the /data volume doesn't contain the rows that are away.
+- Keep room to restore one. Every row that is away or cold comes back hot: about as many bytes as `gunzip -c backup.tar.gz | wc -c` counts. If the server's disk can't hold that, tell the person running this project.
 
 UNDO
 - Back to cold storage on this disk: the same call with -d '{"afterDays": 30, "arcticAfterDays": null}'. All the way hot: -d '{"afterDays": null}'.
   Wait for arctic.rows 0. Reads stay correct throughout.
-- Before running an older image: arctic.rows 0 for 1.29, cold.rows 0 as well for anything older.
+- Before running an older image: arctic.rows 0 for 1.29 or 1.30, cold.rows 0 as well for anything older.
 - Then DELETE $EZBASE/api/cold/destination, and empty the instance's folder in the bucket (destination.folder in GET /api/cold) once no instance made from a copy of this volume needs it.
+```
+
+---
+
+## v1.30 — 2026-12-25
+
+Packing old rows no longer slows with every block packed. With caches warm it ran at 827 rows/s with 1,450 blocks packed and 742 with 3,200. After a restart or a vacuum it is slower for a while (see Measured).
+
+### Fixed
+- **Packing slowed as cold storage grew.** Before it packs a block, ezbase asks whether any of the rows is already packed. The in-memory filter answers that for all but a few dozen of the 4,096 ids, and those go to Postgres. From about 20 ids, Postgres took the index on the collection name instead of the one on ids, and opened the id list of every block packed so far. It does that on a connection's first five lookups and can then settle on a plan that uses the id index. Requests keep moving the packer to another connection, so on an instance with traffic nearly every block paid for it. The lookup can no longer use the collection index.
+- The same lookup runs when documents are deleted by query, when a backup is restored over cold rows, and on every read or write of one cold row. The first two pass many ids and get the same fix.
+
+### Measured
+On 15.6M real market quotes in a 4 GiB container on one Mac, with 24 list reads a second alongside. Another server's disk and traffic will give another pace; measure your own.
+
+| Blocks already packed | 1.29: time per block, share in the lookup | 1.29 pace | 1.30: time per block, share in the lookup | 1.30 pace |
+|---|---|---|---|---|
+| about 1,450 | 315 ms, 47% | 408 rows/s | 157 ms, 0.2% | 827 rows/s |
+| about 3,050 on 1.29, 3,200 on 1.30 with caches warm | 609 ms, 76% | 211 rows/s | 165 ms, 0.2% | 742 rows/s |
+
+- With almost nothing packed, and no reads alongside, 1.29 took 154 ms a block (842 rows/s) and 1.30 took 173 ms (787 rows/s).
+- The 1.30 figure at 3,200 blocks is with the caches warm. After a restart or a vacuum, the first 30 or so blocks take 200 to 700 ms, until the index on packed ids (474 MB at 3,050 blocks) is back in memory. 1.29 has the same warm-up. A server that can't keep that index in memory will stay at the slower pace.
+- **A whole pass is slower than the warm pace.** Over 13 minutes around 3,170 blocks, with one vacuum that stopped packing for 160 s and the slower blocks after it, 1.30 averaged 355 rows/s. A full first pass has not been timed. To estimate one, measure `cold.rows` over a few hours that include a vacuum; don't use the table.
+- With 3,206 blocks packed, deleting 6,046 documents by query went from 68.6 s to 0.1 s, and restoring them from a backup from 29.5 s to 0.3 s.
+
+### Upgrade considerations
+- **Rows already packed by 1.29 need nothing.** Only the query changed; blocks are stored as before. A table with 12.5M rows packed by 1.29 gave the same row count, the same hash over every row and the same 898 API responses on 1.30.
+- **Upgrading in the middle of a pass is safe.** 1.29 was stopped mid-pass at 3,049 blocks and 1.30 started on the same volume: the pass carried on from block 3,049, with no row lost and none both hot and cold. Killing 1.30 mid-pass gave the same result.
+- **A pass starts only when a row is a week past `afterDays`.** This is unchanged from 1.27. If the restart comes when only the last week of old rows is still hot, the pass does not resume at once: those rows stay hot, and are packed with the next pass.
+- Going back to 1.29 needs no change to the data either.
+
+### Agent prompt
+```
+Update this project to ezbase 1.30 (image ghcr.io/ezwrld/ezbase:1.30). GET {ezbase}/api/health must report "1.30". The SDK is unchanged; nothing to change in the app, indexes.json, cold.json or rules.json.
+If this instance has no cold.json, that is all.
+
+If it packs rows into cold storage (GET {ezbase}/api/cold lists a collection):
+1. Before the update, write down cold.rows from GET $EZBASE/api/cold and the count from GET $EZBASE/api/collections/<collection>/stats.
+2. You can update while state is "archiving"; you don't need to wait for the pass or undo anything. Rows packed by 1.29 are used as they are.
+3. After the update, /stats count must equal the count from step 1 plus rows created and minus rows deleted since. If a pass was running and rows a week past afterDays are still hot, state returns to "archiving" within a few minutes and cold.rows rises again.
+4. Measure the pace over an hour: the rise in cold.rows divided by 3600. Compare hours that had no vacuum or restart: those should stay close as cold.rows grows. While Postgres vacuums the collection cold.rows stands still, and packing is slower for a few minutes after a vacuum or a restart.
 ```
 
 ---
@@ -139,7 +182,7 @@ The slowest read of old rows took 1,239 ms while cold storage was being turned o
 - **1.27 and 1.28 cannot read blocks written by 1.29.** To go back to one of them, bring every row back hot first and wait for `cold.rows` 0.
 - On an instance that already holds cold rows, the first boot adds two columns to `_ezbase_cold`, creates `_ezbase_cold_conflicts`, turns off `fastupdate` on the block table's GIN indexes and flushes their pending lists. That takes seconds.
 - **Packing does not shrink the table's file.** Postgres reuses the freed space for new rows, so the file stops growing. The collection's indexes are rebuilt smaller, which does give disk back. On the copy, `market_quotes` kept its 24 GB file and its indexes went from 6.2 GB to 2.7 GB.
-- Moving rows is slower than on 1.28, so saves keep going. Packing ran at 440 rows/s under the burst and 580 at the steady rate after it, so packing the copy's 7.8M old rows would take an estimated 4 to 5 hours, plus any time it waits for a vacuum. Bringing them back took 84 minutes.
+- Moving rows is slower than on 1.28, so saves keep going. Packing ran at 440 rows/s under the burst and 580 at the steady rate after it, but it slowed with every block packed, so the 4 to 5 hours first estimated here for the copy's 7.8M old rows was wrong. 1.30 fixes that and has measured paces. Bringing them back took 84 minutes.
 - Reads of old rows cost more at the median: a get by id went from 0.3 to 0.6 ms. A block's rows are sorted by the collection's most-declared `equals` field, so reads by another field open more pieces: old quotes by `marketId` went from 5.5 to 9.2 ms, and from 2.7 to 10.9 ms when some of the rows were still hot. An hour of old rows by `created` range went from 15.8 to 27 ms, 66 ms at the slowest.
 - While rows are being brought back, `GET /collections/:col/stats` can count up to 4,096 of them twice. Lists and aggregates count each row once.
 
@@ -162,7 +205,7 @@ WATCH
 - curl -s -H "Authorization: Bearer $ADMIN_KEY" $EZBASE/api/cold
   state goes to "archiving", then null when the pass is done. cold.rows rises as rows are packed.
   "waiting for index" means step 2 is not done. "paused: disk full" means free some disk.
-  Packing is slow on purpose: 7.8M rows on a copy of Aura's data would take an estimated 4 to 5 hours.
+  Packing is slow on purpose, and on 1.29 it gets slower with every block packed. 1.30 fixes that; its entry has measured paces.
   cold.rows stands still while Postgres vacuums the collection; that is expected. After the pass, a VACUUM and an index rebuild run for a few more minutes. Those two have not been tested during a write burst and might make saves wait in one, so hold off on restarts and bulk loads until they finish.
 - Compare save and read times with the hour before. If they are worse than you can accept, undo.
 - A restart loses nothing at any point; the pass carries on where it stopped.

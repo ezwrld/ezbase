@@ -444,6 +444,9 @@ curl -X PUT -H "Authorization: Bearer $EZBASE_ADMIN_KEY" -H 'Content-Type: appli
   copy of the volume still uses it.
 - A copy of the `/data` volume doesn't contain the rows that are away. An
   ezbase backup does.
+- Restoring a backup writes the rows that were away or cold back hot, so the
+  server needs disk space for them at full size. The unpacked backup is a good
+  estimate: `gunzip -c backup.tar.gz | wc -c`.
 - Changing the collection's declared `equals` or `orderedBy` fields makes ezbase
   read its blocks at the destination again to index them by the new fields. Until
   then, reads by a new field are right but fetch from every block that is away.

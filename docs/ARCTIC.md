@@ -103,6 +103,8 @@ A damaged object stops the come-back at its block, and the state says `destinati
 
 A backup fetches every row that is away and writes it as an ordinary document, so it is complete without the destination. It holds neither credentials nor key. If the destination is down the backup fails and leaves no file. A copy of the `/data` volume does **not** contain the rows that are away: it holds their index and the key, and the destination has the only copy.
 
+Restoring a backup writes every row hot, including those that were away or cold, so the server needs disk space for all of them at full size. In the collection measured below a hot row takes 1,925 bytes and a row that is away 10.5: the 7.9 million old rows need 15 GB after a restore and 83 MB while they are away. The restored instance packs and moves them again once its `cold.json` and destination say so. To estimate the space, unpack the backup and count its bytes (`gunzip -c backup.tar.gz | wc -c`): 10.5 GB of this collection's rows restored to an 8.9 GB table and 2.3 GB of indexes. More declared indexes need more.
+
 ## Measured
 
 15.6 million real documents, 7.9 million of them old and about 2.3 KB of JSON each, on one Mac with SeaweedFS as the destination.
@@ -110,7 +112,7 @@ A backup fetches every row that is away and writes it as an ordinary document, s
 | Per old row | Data | Indexes | Total here | At the destination |
 |---|---|---|---|---|
 | Hot | 1,532 B | 393 B | 1,925 B | |
-| Cold (1.29) | 62 B | 42 B | 105 B | |
+| Cold | 62 B | 42 B | 105 B | |
 | Arctic | 8.3 B | 2.2 B | 10.5 B | 51 B |
 
 | Typical / slowest 5%, ms | Cold | Arctic | Arctic, 20 ms simulated network | Requests, KB |
@@ -121,7 +123,7 @@ A backup fetches every row that is away and writes it as an ordinary document, s
 | Replayed production reads of recent rows | 4.2 / 61 | 4.2 / 62 | 3.9 / 57 | 0 |
 | All rows of one hour, across every group | 51 / 73 | 57 / 89 | 805 / 1,086 | 288, 4,358 |
 
-Counting every document per type and source, with all old rows away, took 102 s: 1,924 requests and 394 MB. An aggregate over old rows costs that much each time it runs. The 15 s limit on aggregates grows by 100 ms per old block read, as in 1.29. Once every row was hot again the same request reached the plain 15 s limit and was refused, and the same count in Postgres gave the same 55 groups.
+Counting every document per type and source, with all old rows away, took 102 s: 1,924 requests and 394 MB. An aggregate over old rows costs that much each time it runs. The 15 s limit on aggregates grows by 100 ms per old block read. Once every row was hot again the same request reached the plain 15 s limit and was refused, and the same count in Postgres gave the same 55 groups.
 
 ### Saves and recent reads while blocks move
 
@@ -137,7 +139,7 @@ The lists of one recent group are either in memory (about 20 ms at most) or read
 
 An earlier version did slow the large recent lists: their slowest 5% took 109 ms in the same run, and 295 ms against 72 and 75 ms in a shorter one with 21 lists. A list that had already finished was thrown away and run again when a block was written during it. Now it is kept when it touched no cold row.
 
-The filter in memory took 23.6 MB for 7.9 million rows and 0.3 s to build at boot. A backup of all 15.6 million rows took 679 s before the move, and 695 s with every old row away and no network delay. Packing rows into blocks frees space inside the hot table's file for new rows; the file itself keeps its size, as in 1.29.
+The filter in memory took 23.6 MB for 7.9 million rows and 0.3 s to build at boot. A backup of all 15.6 million rows took 679 s before the move, and 695 s with every old row away and no network delay. Packing rows into blocks frees space inside the hot table's file for new rows; the file itself keeps its size.
 
 ### The same answers
 
