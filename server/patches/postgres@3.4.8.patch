@@ -1,0 +1,40 @@
+diff --git a/src/index.js b/src/index.js
+index c7fba3dace20173f4cb13f3f138bb6d213b43683..3dd9323450a87ec34fa13f71f87c88965bc11455 100644
+--- a/src/index.js
++++ b/src/index.js
+@@ -336,9 +336,7 @@ function Postgres(a, b) {
+     if (closed.length)
+       return connect(closed.shift(), query)
+ 
+-    busy.length
+-      ? go(busy.shift(), query)
+-      : queries.push(query)
++    queries.push(query)
+   }
+ 
+   function go(c, query) {
+@@ -402,20 +400,10 @@ function Postgres(a, b) {
+     if (queries.length === 0)
+       return move(c, open)
+ 
+-    let max = Math.ceil(queries.length / (connecting.length + 1))
+-      , ready = true
+-
+-    while (ready && queries.length && max-- > 0) {
+-      const query = queries.shift()
+-      if (query.reserve)
+-        return query.reserve(c)
+-
+-      ready = c.execute(query)
+-    }
+-
+-    ready
+-      ? move(c, busy)
+-      : move(c, full)
++    const query = queries.shift()
++    query.reserve
++      ? query.reserve(c)
++      : go(c, query)
+   }
+ 
+   function onclose(c, e) {

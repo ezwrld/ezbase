@@ -58,6 +58,7 @@ COPY --from=console-builder /build/console/dist /app/console/dist
 # Copy server source + install deps
 WORKDIR /app/server
 COPY server/package.json server/bun.lock* ./
+COPY server/patches ./patches
 RUN bun install --production
 COPY server/src ./src
 

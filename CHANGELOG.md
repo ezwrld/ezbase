@@ -13,6 +13,58 @@ Pin a release tag (`ghcr.io/ezwrld/ezbase:1.17`) to control when you take upgrad
 
 ---
 
+## v1.31 — 2026-12-25
+
+A slow query no longer holds up unrelated requests. While all 50 database connections are busy, a new query waits for the first one that comes free. Before, it could be tied to one particular slow query and wait for that to finish.
+
+### Fixed
+- **Reads of one record took as long as the slowest query running.** ezbase keeps 50 connections to Postgres. When all 50 were in use for a moment, its Postgres driver (postgres.js) sent the next query down the connection that had been busy longest, behind whatever ran there. A 7-second `/stats` call could make a read of one record in another collection take 7 seconds, while the other 49 connections came free within milliseconds. A connection that came free also took several waiting queries at once, so one slow query among them held up the rest. Now each waiting query goes to the next free connection, one at a time, in the order they arrived.
+- The fix is a small patch to the driver in `server/patches/`, with `postgres` pinned to 3.4.8. Transactions still send their statements without waiting for each reply.
+
+### Measured
+1.30 and 1.31 in containers of 1 GiB and 4 CPUs on one Mac, over HTTP. Slow `/stats` calls ran alongside reads of single records in another collection.
+
+| Running alongside the reads | 1.30: reads over 1 s, slowest | 1.31: reads over 1 s, slowest |
+|---|---|---|
+| 1 slow query, 200 reads at once | 14 of 1,600, 6,050 ms | 0 of 1,600, 28 ms |
+| 10 slow queries, 200 reads at once | 176 of 1,600, 6,063 ms | 0 of 1,600, 20 ms |
+| 40 slow queries, 40 reads at once | 116 of 320, 6,085 ms | 0 of 320, 9 ms |
+| All 50 connections slow, 5 of them freed after about 2 s, 40 reads at once | 242 of 320, 6,080 ms | 120 of 320, 2,068 ms |
+
+With no slow query, each client sending its next request as soon as the last one returned:
+
+| | 1.30 | 1.31 |
+|---|---|---|
+| Reads, 10 at once | 12,199/s, p99 2.0 ms | 14,428/s, p99 1.9 ms |
+| Reads, 50 at once | 12,910/s, p99 6.2 ms | 14,738/s, p99 6.8 ms |
+| Reads, 200 at once | 14,306/s, p50 12.8, p99 37 ms | 14,665/s, p50 11.9, **p99 80 ms** |
+| Writes, 10 at once | 6,965/s, p99 2.7 ms | 8,707/s, p99 2.4 ms |
+| Writes, 50 at once | 7,875/s, p99 10.1 ms | 10,584/s, p99 7.9 ms |
+| Writes, 200 at once | 8,219/s, p99 40.8 ms | 10,788/s, p99 29.5 ms |
+
+- **Reads at full speed with 200 clients have a longer tail.** About 1 read in 50 took 50 to 200 ms. The wait is in the image's nginx, which opens a new connection to the API for every request and is now the slowest part at around 14,600 reads/s. Below that limit there is no such tail: in bursts of 200 at 6,000 reads/s, p99 was 12 ms on 1.31 and 32 to 35 ms on 1.30.
+
+### Upgrade considerations
+- None. Data, API, SDK and config files are unchanged, and going back to 1.30 needs nothing either.
+- A slow query is still slow, and a request still waits when all 50 connections are held by slow queries. It now waits for the first to finish.
+
+### Agent prompt
+```
+Update this project to ezbase 1.31 (image ghcr.io/ezwrld/ezbase:1.31). GET {ezbase}/api/health must report "1.31". The SDK is unchanged; nothing to change in the app, indexes.json, cold.json or rules.json.
+
+What you would have noticed before: now and then a read of one document took seconds, about as long as a slow request (such as /stats on a big collection) running at the same moment, and the same read was fast when repeated.
+
+To check it, list the single-document reads that took a second or more. Run this before the update, because a new container starts with an empty log, and again after a day of normal traffic on 1.31:
+docker exec <ezbase container> sh -c "grep -ahE -- '--> GET /api/(db/[^/]+/)?collections/[^/ ?]+/[^/ ?]+ ' /var/log/supervisor/server.log* | grep -avE '/(stats|shapes|indexes|permissions|sse) ' | grep -avE '[0-9]ms *$' | sort | uniq -c | sort -rn | head -20"
+The last column is the time in whole seconds. The log keeps the newest 500 MB or so.
+
+After the update that list should be empty or nearly so. If slow reads remain, look at what Postgres is doing while one happens:
+docker exec <ezbase container> psql postgresql://ezbase:ezbase@localhost:5432/ezbase -c "select state, now() - query_start as running, left(query, 100) from pg_stat_activity where state <> 'idle' order by 2 desc"
+About 50 rows means every connection is held by a slow query: make those queries cheaper. Far fewer means the delay is somewhere else; report it with this output.
+```
+
+---
+
 ## v1.30 — 2026-12-25
 
 Packing old rows no longer slows with every block packed. With caches warm it ran at 827 rows/s with 1,450 blocks packed and 742 with 3,200. After a restart or a vacuum it is slower for a while (see Measured).
