@@ -46,6 +46,7 @@ const SELECT_ROWS = 512
 const THAW_ROWS = 256
 const TICK_MS = 30_000
 const PASS_EVERY_MS = 60 * 60_000
+const SMALL_WASTE = 1 << 20
 const VACUUM_POLL_MS = 5_000
 // A newly declared collection waits this long, so every process has reloaded cold.json
 // and no read that started before it is still running against the hot table alone.
@@ -2423,6 +2424,7 @@ async function moveOut(database: string, collection: string, afterDays: number) 
     `SELECT id FROM ONLY ${coldTable(database)} WHERE collection = $1 AND created_max < $2 AND updated_max < $2 AND pieces IS NOT NULL ORDER BY id`, [collection, cutoff])
   if (!due.length) {
     activity.delete(key)
+    if (arcticDatabases.has(database) && (await wasted(sql, database)).any) await maintenance((conn) => shrink(conn, database))
     return
   }
   try {
@@ -2512,6 +2514,22 @@ async function bringBack(database: string, collection: string) {
 }
 
 /**
+ * Whether the block table or its indexes take more than twice what the blocks in it need, read from
+ * their sizes so that a restart cannot forget it. The indexes take about five bytes for each byte of
+ * the ids and keys they list.
+ */
+async function wasted(conn: Pick<postgres.Sql<{}>, 'unsafe'>, database: string) {
+  const cold = coldTable(database)
+  const [size] = await conn.unsafe<{ lists: number; rest: number; table: number; indexes: number }[]>(
+    `SELECT coalesce(sum(pg_column_size(ids) + pg_column_size(keys)), 0)::float8 AS lists,
+       coalesce(sum(pg_column_size(payload) + pg_column_size(masks)), 0)::float8 AS rest,
+       pg_table_size($1::regclass)::float8 AS table, pg_indexes_size($1::regclass)::float8 AS indexes FROM ONLY ${cold}`, [cold])
+  const table = size.table > 2 * (size.lists + size.rest) + SMALL_WASTE
+  const indexes = size.indexes > 2 * 5 * size.lists + SMALL_WASTE
+  return { table, indexes, any: table || indexes }
+}
+
+/**
  * Gives the disk back what moved-out blocks took. VACUUM only cuts free pages off the end of a table,
  * and the blocks still here sit there, so when they fill less than half of it they are written again first.
  */
@@ -2519,10 +2537,7 @@ async function shrink(conn: postgres.ReservedSql<{}>, database: string) {
   const cold = coldTable(database)
   await conn.unsafe(`SET vacuum_cost_delay = '2ms'; SET vacuum_cost_limit = 200`)
   await conn.unsafe(`VACUUM ${cold}`)
-  const [{ live, size }] = await conn.unsafe<{ live: number; size: number }[]>(
-    `SELECT coalesce(sum(pg_column_size(payload) + pg_column_size(ids) + pg_column_size(keys) + pg_column_size(masks)), 0)::float8 AS live,
-       pg_table_size($1::regclass)::float8 AS size FROM ONLY ${cold}`, [cold])
-  if (live * 2 < size) {
+  if ((await wasted(conn, database)).table) {
     const blocks = await conn.unsafe<{ id: string }[]>(`SELECT id FROM ONLY ${cold} ORDER BY id DESC`)
     for (const { id } of blocks) {
       const t0 = performance.now()
@@ -2531,7 +2546,7 @@ async function shrink(conn: postgres.ReservedSql<{}>, database: string) {
     }
     await conn.unsafe(`VACUUM ${cold}`)
   }
-  await reindex(conn, database, '_ezbase_cold')
+  if ((await wasted(conn, database)).indexes) await reindex(conn, database, '_ezbase_cold')
   await conn.unsafe(`VACUUM (ANALYZE) ${arcticTable(database)}`)
   await conn.unsafe(`ANALYZE ${cold}`)
 }
