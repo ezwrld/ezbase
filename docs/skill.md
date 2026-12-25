@@ -352,8 +352,10 @@ realtime. Cold reads are slower; hot reads and writes are not.
   the block, delete the hot rows), so a crash loses or duplicates nothing.
   A pass runs once a week of rows is due, and packs them sorted by the
   collection's most-declared `equals` field, so one game's rows share a few
-  blocks. Archiving runs a tenth of the time; the first pass over a big
-  collection takes hours.
+  blocks.
+- Moving rows, in either direction, runs a tenth of the time and pauses while
+  Postgres vacuums the collection, so saves are not held up. A large
+  collection's first pass, or bringing it back hot, takes hours.
 - Updating, replacing, or deleting a cold row brings it back hot first.
 - A row found both hot and cold (left by an interrupted restore on 1.27/1.28)
   reads as its hot copy, the newer one, in every read and backup; deleting it

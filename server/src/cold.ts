@@ -42,6 +42,7 @@ const BLOCK_RAW_BYTES = 16 * 1024 * 1024
 const SELECT_ROWS = 512
 const TICK_MS = 30_000
 const PASS_EVERY_MS = 60 * 60_000
+const VACUUM_POLL_MS = 5_000
 // A newly declared collection waits this long, so every process has reloaded cold.json
 // and no read that started before it is still running against the hot table alone.
 const GRACE_MS = 60_000
@@ -1824,6 +1825,26 @@ async function collectionTables(): Promise<{ database: string; collection: strin
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
 
+/**
+ * Follows every block moved in or out of cold storage: nine tenths of the time idle, and idle for as
+ * long as Postgres vacuums the collection or its blocks. Moving a block dirties many pages, and the
+ * WAL it writes brings checkpoints closer. A vacuum on top of that filled the disk's queue under
+ * Aura's post-restart burst, and saves waited up to 1.9 s for their WAL.
+ */
+async function rest(database: string, collection: string, t0: number) {
+  await sleep(Math.max(20, 9 * (performance.now() - t0)))
+  while (await vacuuming(database, collection)) await sleep(VACUUM_POLL_MS)
+}
+
+async function vacuuming(database: string, collection: string): Promise<boolean> {
+  const tables = [qualifiedTableName(database, collection), coldTable(database)]
+  const rows = await sql`
+    SELECT 1 FROM pg_stat_progress_vacuum v
+    JOIN pg_class c ON v.relid IN (c.oid, c.reltoastrelid)
+    WHERE c.oid = ANY(${tables}::regclass[]) LIMIT 1`
+  return rows.length > 0
+}
+
 function diskTooFull(): boolean {
   try {
     const stat = fs.statfsSync(DATA_DIR)
@@ -1887,9 +1908,7 @@ async function archive(database: string, collection: string, afterDays: number) 
           const t = totals.get(key) ?? { blocks: 0, rows: 0, bytes: 0, rawBytes: 0 }
           totals.set(key, { blocks: t.blocks + 1, rows: t.rows + block.rows, bytes: t.bytes + block.bytes, rawBytes: t.rawBytes + block.raw })
         }
-        // Nine tenths of the time idle: archiving dirties every page it empties, and the WAL it writes
-        // brings checkpoints closer, whose fsyncs saves then wait behind.
-        await sleep(Math.max(20, 9 * (performance.now() - t0)))
+        await rest(database, collection, t0)
       }
       if (filled.count < WINDOW_ROWS) break
       after = { created: String(last.created_at), id: last.id }
@@ -1984,7 +2003,7 @@ async function rekey(database: string, collection: string) {
         if (!block) return
         await writeBlock(tx, database, collection, openBlock(block).map(splitLine), id)
       }))
-      await sleep(Math.max(20, performance.now() - t0))
+      await rest(database, collection, t0)
     }
   } finally {
     activity.delete(key)
@@ -2012,7 +2031,7 @@ async function thaw(database: string, collection: string) {
       moved += block.rows
       adjustTotals(database, collection, -1, -block.rows)
       activity.set(key, { state: 'restoring', since: activity.get(key)!.since })
-      await sleep(Math.max(20, performance.now() - t0))
+      await rest(database, collection, t0)
     }
   } finally {
     if (activity.get(key)?.state === 'restoring') activity.delete(key)
