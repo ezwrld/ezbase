@@ -164,9 +164,11 @@ async function runReported(c: Context, target: QueryTarget, query: string, param
   return rows
 }
 
+const wantsPlan = (c: Context) => c.get('role') === 'admin' && !!c.req.header('x-ezbase-explain')
+
 /** An admin's X-Ezbase-Explain: the real plan, run on the same connection as the query. */
 async function explainInto(c: Context, exec: (query: string, params: unknown[]) => Promise<any[]>, query: string, params: unknown[]) {
-  if ((c.get('role') || 'anonymous') !== 'admin' || !c.req.header('x-ezbase-explain')) return
+  if (!wantsPlan(c)) return
   const [{ 'QUERY PLAN': plan }] = await exec(`EXPLAIN (ANALYZE, FORMAT JSON) ${query}`, params)
   c.header('X-Ezbase-Plan', summarizePlan(plan[0]))
 }
@@ -174,7 +176,7 @@ async function explainInto(c: Context, exec: (query: string, params: unknown[]) 
 /** Headers for a read that went through cold storage: total database time, and what cold blocks it read. */
 function reportCold(c: Context, target: QueryTarget, ms: number, cold: ColdInfo) {
   c.header('X-Ezbase-Index', target.index)
-  c.header('Server-Timing', `db;dur=${ms.toFixed(1)}, cold;dur=${cold.ms.toFixed(1)};desc="${cold.blocks} blocks, ${cold.rows} rows"`)
+  c.header('Server-Timing', `db;dur=${ms.toFixed(1)}, cold;dur=${cold.ms.toFixed(1)};desc="${cold.blocks} blocks, ${cold.rows} rows, ${cold.pieces} pieces"`)
   recordUnserved(target.database, target.collection, target.unserved, ms)
 }
 
@@ -437,6 +439,8 @@ function collectionRoutes(getDatabase: (c: Context) => string) {
               order: listOrder(orderBy, order),
               limit: limitRows,
               offset: pageEnd(offsetParam, 0),
+              projected: fields !== undefined,
+              explain: false,
               top: () => prepareQuery(database, collection, whereParam, orderBy, order, String(pageEnd(offsetParam, limitRows!)), docFilters, undefined, undefined, subqueries, true),
             },
             build,
@@ -603,12 +607,13 @@ function collectionRoutes(getDatabase: (c: Context) => string) {
     let build: (sources?: Map<string, string>) => ReturnType<typeof prepareQuery>
     let scopes: ReturnType<typeof coldScopes>
     let subqueries: SubqueryAccess
+    let fields: string[] | undefined
     try {
       const wheres = parseWhere(c.req.query('where'))
       const resolved = await resolveSubqueries(c, database, wheres)
       if (!resolved.ok) return resolved.response
       subqueries = resolved.subqueries
-      const fields = parseFields(c.req.query('fields'))
+      fields = parseFields(c.req.query('fields'))
       build = (sources) => prepareQuery(
         database,
         collection,
@@ -655,6 +660,8 @@ function collectionRoutes(getDatabase: (c: Context) => string) {
           order: listOrder(c.req.query('orderBy'), c.req.query('order')),
           limit: limitRows,
           offset: pageEnd(c.req.query('offset'), 0),
+          projected: fields !== undefined,
+          explain: wantsPlan(c),
           top: () => prepareQuery(database, collection, c.req.query('where'), c.req.query('orderBy'), c.req.query('order'), String(pageEnd(c.req.query('offset'), limitRows!)), docFilters, undefined, undefined, subqueries, true),
         },
         build,

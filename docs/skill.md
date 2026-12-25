@@ -367,15 +367,20 @@ realtime. Cold reads are slower; hot reads and writes are not.
 - Blocks list every value of the fields your `indexes.json` queries with
   `equals`, so `where('gameId', '==', x)` reads only blocks that hold `x`, and
   record the min/max of declared `orderedBy` fields, so an ordered read with a
-  limit stops at the blocks that can still change its page. A read that must
-  see every row (an aggregate over the whole collection) unpacks every block.
+  limit stops at the blocks that can still change its page.
+- A block holds about 4,096 rows in pieces of about 64, each compressed on its
+  own, and records which pieces hold each value, so a read unpacks only the
+  pieces its rows are in; a get by id unpacks one. A read that must see every
+  row (an aggregate over the whole collection) unpacks everything.
+- Blocks written by 1.27 or 1.28 have no pieces: a read unpacks them whole
+  until the background repack, or a write to one of their rows, rewrites them.
 - A read whose pinned `equals` values were never archived, and a new row,
   delete or miss whose id was never archived, costs what it costs without
   cold storage: the server keeps a filter of every block's values and ids
   (built at boot, a few seconds and tens of MB for 30M cold rows).
-- A read unpacks about 4,096 rows per block (~50 ms each). One read may unpack at most a quarter of the free disk; past that it returns 400 asking for a narrower `where`. Aggregates get 100 ms more timeout per cold block.
+- One read may unpack at most a quarter of the free disk; past that it returns 400 asking for a narrower `where`. Aggregates get 100 ms more timeout per cold block.
 - `Server-Timing` on a read of a collection with cold rows adds
-  `cold;dur=…;desc="N blocks, M rows"`.
+  `cold;dur=…;desc="N blocks, M rows, P pieces"`: what it unpacked.
 
 ```bash
 curl -s -H "Authorization: Bearer $EZBASE_ADMIN_KEY" $EZBASE_URL/api/cold
