@@ -171,7 +171,7 @@ Reading the 185 blocks again took 72 s and grew what stays here from 7.86 to 8.5
 
 - Rewriting blocks that have lost most of their rows.
 - Fetching several blocks at once in backups.
-- Console controls.
+- Setting the destination or `arcticAfterDays` from the console. The Documents tab shows where rows are.
 
 ## Not tested
 

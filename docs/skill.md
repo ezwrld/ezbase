@@ -1157,7 +1157,7 @@ Upload request: `POST` with `multipart/form-data`, field name `file`. Returns `F
 | PUT | `/cold/destination` | `{ endpoint, bucket, region, accessKeyId, secretAccessKey }`: tested with a trial object, then saved. The first answer holds the encryption `key`, once. 409 if rows are away and the endpoint or bucket changes |
 | DELETE | `/cold/destination` | Forget the destination and its key (409 while rows are away) |
 
-`GET /collections/:col/stats` on a collection with cold rows adds `hot`, `cold`, `afterDays`, `state`; `count` includes cold rows.
+`GET /collections/:col/stats` on a collection with cold rows adds `hot`, `cold`, `arctic`, `afterDays`, `arcticAfterDays`, `state`; `count` is all three.
 
 ### Backups (admin only)
 

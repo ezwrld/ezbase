@@ -23,8 +23,11 @@ Rows that cold storage has packed can move on to an S3-compatible bucket, rented
 - **When the destination is down,** a read, `PATCH` or backup that needs it answers 503 with the reason. Every other read goes on, and saves never wait for it.
 - **Copies of a volume are safe.** ezbase never deletes or overwrites a block's object, so two instances started from copies of one `/data` can both move, change and bring back rows.
 - `GET /api/cold` shows the destination and, per collection, the rows, blocks and bytes that are away. `Server-Timing` adds `arctic;desc="N requests, B bytes"` to a read that used the destination.
+- **Documents tab.** The console shows a collection's hot, cold and arctic rows, the disk each takes on this server, the size in the bucket, and "Arctic after N days" beside "Cold after N days". Turning cold storage off counts the arctic rows among those that come back hot. The destination and `arcticAfterDays` are still set through the API or `cold.json`.
+- `GET /api/collections/:col/stats` adds `arctic` and `arcticAfterDays`, and its `count` includes rows that are away.
 
 ### Changed
+- **The document count stays right while rows come back hot.** `/stats` and the Documents tab counted packed rows as they were when the restore began, so rows already back were counted twice until it ended. They now read the block tables on every request. While blocks are being packed or restored the count can still be off by at most one block, 4,096 rows, for as long as that block takes.
 - **Recent lists keep their time while blocks are written.** A list that touches no cold row was run a second time when a block happened to be written during it. It now runs once.
 
 ### Measured

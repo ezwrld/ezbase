@@ -119,8 +119,9 @@ export function validateCold(value: unknown): string | null {
     const days = (entry as { afterDays: unknown }).afterDays
     if (!Number.isInteger(days) || (days as number) < 1) return `${name}: "afterDays" must be a whole number of days, at least 1`
     const { arcticAfterDays } = entry as ColdEntry
-    if (arcticAfterDays !== undefined && (!Number.isInteger(arcticAfterDays) || arcticAfterDays < (days as number))) {
-      return `${name}: "arcticAfterDays" must be a whole number of days, at least "afterDays"`
+    if (arcticAfterDays !== undefined && !Number.isInteger(arcticAfterDays)) return `${name}: "arcticAfterDays" must be a whole number of days`
+    if (arcticAfterDays !== undefined && arcticAfterDays < (days as number)) {
+      return `${name}: "afterDays" (${days}) can't be more than "arcticAfterDays" (${arcticAfterDays})`
     }
   }
   return null
@@ -205,11 +206,12 @@ async function coldDatabases(): Promise<string[]> {
   return rows.map((row) => row.schema.slice(3)).filter((name) => !validateDatabaseName(name))
 }
 
-async function refreshTotals() {
-  const next = new Map<string, Totals>()
-  const nextArctic = new Map<string, Totals & { objectBytes: number }>()
-  const nextConflicts = new Map<string, Conflicts>()
-  for (const database of await coldDatabases()) {
+type Held = { all: Map<string, Totals>; arctic: Map<string, Totals & { objectBytes: number }> }
+
+async function readTotals(databases: string[]): Promise<Held> {
+  const all: Held['all'] = new Map()
+  const away: Held['arctic'] = new Map()
+  for (const database of databases) {
     const arctic = arcticDatabases.has(database)
     // Bytes are what a block costs on disk: payload, id and key lists, and its share of the GIN indexes by rows.
     const rows = await sql.unsafe<{ collection: string; away: boolean; blocks: string; rows: string; bytes: string; raw: string; share: string; objects: string | null }[]>(
@@ -224,15 +226,24 @@ async function refreshTotals() {
     for (const row of rows) {
       const key = keyOf(database, row.collection)
       const part = { blocks: Number(row.blocks), rows: Number(row.rows), bytes: Math.round(Number(row.bytes) + Number(row.share)), rawBytes: Number(row.raw) }
-      if (row.away) nextArctic.set(key, { ...part, objectBytes: Number(row.objects) })
-      const other = next.get(key) ?? { blocks: 0, rows: 0, bytes: 0, rawBytes: 0 }
-      next.set(key, {
+      if (row.away) away.set(key, { ...part, objectBytes: Number(row.objects) })
+      const other = all.get(key) ?? { blocks: 0, rows: 0, bytes: 0, rawBytes: 0 }
+      all.set(key, {
         blocks: other.blocks + part.blocks,
         rows: other.rows + part.rows,
         bytes: other.bytes + part.bytes,
         rawBytes: other.rawBytes + part.rawBytes,
       })
     }
+  }
+  return { all, arctic: away }
+}
+
+async function refreshTotals() {
+  const databases = await coldDatabases()
+  const next = await readTotals(databases)
+  const nextConflicts = new Map<string, Conflicts>()
+  for (const database of databases) {
     const [log] = await sql<{ exists: boolean }[]>`SELECT to_regclass(${conflictTable(database)}) IS NOT NULL AS exists`
     if (!log.exists) continue
     for (const row of await sql.unsafe<{ collection: string; rows: string; last_at: string }[]>(`SELECT collection, rows, last_at FROM ${conflictTable(database)}`)) {
@@ -242,11 +253,11 @@ async function refreshTotals() {
   conflicts.clear()
   for (const [key, value] of nextConflicts) conflicts.set(key, value)
   // A process that just moved rows knows more than a snapshot taken before it did.
-  for (const [key, value] of totals) if (value.blocks > 0 && !next.has(key) && activity.has(key)) next.set(key, value)
+  for (const [key, value] of totals) if (value.blocks > 0 && !next.all.has(key) && activity.has(key)) next.all.set(key, value)
   totals.clear()
-  for (const [key, value] of next) totals.set(key, value)
+  for (const [key, value] of next.all) totals.set(key, value)
   arcticTotals.clear()
-  for (const [key, value] of nextArctic) arcticTotals.set(key, value)
+  for (const [key, value] of next.arctic) arcticTotals.set(key, value)
 }
 
 export function forgetDatabase(database: string) {
@@ -2801,14 +2812,15 @@ export type ColdStatus = {
 }
 
 /** Hot and cold rows and bytes for one collection; hot bytes are the table plus its indexes. */
-export async function coldStatus(database: string, collection: string): Promise<ColdStatus> {
+export async function coldStatus(database: string, collection: string, held?: Held): Promise<ColdStatus> {
   const key = keyOf(database, collection)
+  held ??= await readTotals((await hasColdTable(database)) ? [database] : [])
   const [hot] = await sql<{ rows: string; bytes: string }[]>`
     SELECT greatest(c.reltuples, 0)::bigint AS rows, pg_total_relation_size(c.oid) AS bytes
     FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
     WHERE n.nspname = ${`db_${database}`} AND c.relname = ${`col_${collection}`}`
-  const all = totals.get(key) ?? { blocks: 0, rows: 0, bytes: 0, rawBytes: 0 }
-  const arctic = arcticTotals.get(key) ?? null
+  const all = held.all.get(key) ?? { blocks: 0, rows: 0, bytes: 0, rawBytes: 0 }
+  const arctic = held.arctic.get(key) ?? null
   const without = (name: keyof Totals) => Math.max(0, all[name] - (arctic?.[name] ?? 0))
   return {
     database,
@@ -2832,7 +2844,7 @@ export async function coldOverview(): Promise<ColdStatus[]> {
     const key = keyOf(database, collection)
     if (!(present && file.collections[collection]) && !totals.has(key) && !conflicts.has(key)) continue
     seen.add(key)
-    out.push(await coldStatus(database, collection))
+    out.push(await coldStatus(database, collection, { all: totals, arctic: arcticTotals }))
   }
   return out
 }
