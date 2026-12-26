@@ -13,6 +13,85 @@ Pin a release tag (`ghcr.io/ezwrld/ezbase:1.17`) to control when you take upgrad
 
 ---
 
+## v1.34 — unreleased
+
+Rows that cold storage has packed can move on to an S3-compatible bucket, rented or your own, encrypted before they leave. The same queries return the same rows. About 10 bytes per row stay on ezbase's disk, where 1.33 keeps 105. It is off until an admin sets a destination and a collection in `cold.json` asks for it.
+
+### Added
+- **Arctic storage.** `arcticAfterDays` beside `afterDays` in `cold.json` sends a collection's cold blocks to the instance's destination, set once with `PUT /api/cold/destination`. ezbase writes each block, reads it back and compares it before it drops the local copy, so a crash at any point loses no row. A read fetches only the pieces of about 64 rows it needs, by byte range. See `docs/ARCTIC.md`.
+- **Encryption.** Every piece is sealed with AES-256-GCM and bound to its object and position, so a changed, swapped or cut object gives a 503 and never a wrong row. The first `PUT /api/cold/destination` returns the key, once.
+- **When the destination is down,** a read, `PATCH` or backup that needs it answers 503 with the reason. Every other read goes on, and saves never wait for it.
+- **Copies of a volume are safe.** ezbase never deletes or overwrites a block's object, so two instances started from copies of one `/data` can both move, change and bring back rows.
+- `GET /api/cold` shows the destination and, per collection, the rows, blocks and bytes that are away. `Server-Timing` adds `arctic;desc="N requests, B bytes"` to a read that used the destination.
+- **Documents tab.** The console shows a collection's hot, cold and arctic rows, the disk each takes on this server, the size in the bucket, and "Arctic after N days" beside "Cold after N days". Turning cold storage off counts the arctic rows among those that come back hot. The destination and `arcticAfterDays` are still set through the API or `cold.json`.
+- `GET /api/collections/:col/stats` adds `arctic` and `arcticAfterDays`, and its `count` includes rows that are away. As in 1.33, the count can be off by up to one block, 4,096 rows, while cold blocks are being packed or brought back hot. Moving blocks to the destination doesn't change it.
+
+### Changed
+- **Recent lists keep their time while blocks are written.** A list that touches no cold row was run a second time when a block happened to be written during it. It now runs once.
+
+### Measured
+15.6 million real documents, 7.9 million of them old, on one Mac. The 20 ms network is simulated; a rented bucket has not been measured yet.
+
+| Typical / slowest 5%, ms | Cold | Arctic, no network delay | Arctic, 20 ms simulated |
+|---|---|---|---|
+| One old row by id | 1.6 / 3.4 | 2.6 / 4.9 | 27 / 35 |
+| Old rows by a declared field | 3.5 / 92 | 5.1 / 109 | 35 / 257 |
+| Recent rows, replayed production reads | 4.2 / 61 | 4.2 / 62 | 3.9 / 57 |
+
+An old row takes 10.5 bytes on ezbase's disk and 51 at the destination, against 105 cold. While all 1,920 blocks moved out under a production write load, lists of the newest 10,000 rows took 59.4 / 69.8 ms, against 60.6 / 71.3 and 59.5 / 67.7 with nothing moving, and saves took 0.7 / 3.3 ms, against 1.0 / 3.5 and 0.7 / 3.1.
+
+### Upgrade considerations
+- Nothing turns arctic storage on. Without a destination and `arcticAfterDays`, cold storage works as in 1.33, and so does an instance without `cold.json`.
+- **Save the key.** It is in the first answer to `PUT /api/cold/destination` and in no later one. If the `/data` volume is lost, the rows that are away can only be read with that key or from an ezbase backup.
+- **A copy of the `/data` volume does not contain the rows that are away.** An ezbase backup does; it fetches every one of them, so it needs the destination and takes as long as the network needs.
+- **ezbase never deletes its objects.** Rows that came back or were deleted stay in the bucket, encrypted, until you delete the instance's folder. If a deleted row must be gone everywhere, bring the collection back, delete the folder and set the destination again for a new key.
+- **Restoring a backup needs disk space for every old row.** Rows that were away or cold come back hot, at full size: 1,925 bytes each in the measured collection, where 10.5 stay here while they are away. They shrink again only after the new instance has packed and moved them. `gunzip -c backup.tar.gz | wc -c` is a good estimate: 10.5 GB of documents restored to an 8.9 GB table and 2.3 GB of indexes.
+- **1.33 and older cannot read rows that are away.** To go back, bring them back first and wait until `arctic.rows` is 0.
+- Reads of rows that are away cost a network round trip or more. A get by id makes 2 requests. A read across many blocks makes hundreds, so keep `arcticAfterDays` past the age the app lists or aggregates.
+- After a move ezbase vacuums the table that held the blocks and rebuilds its indexes when they hold more than twice what they need, so that disk comes back. The hot table's file keeps its size, as in 1.33. A restart only delays this work: a row named `_ezbase_cold` in `_ezbase_cold_reclaimed` says it is done.
+- Rows that come back from the destination to cold storage start no vacuum or index rebuild of the hot table.
+- Code that compares `state` from `GET /api/cold` can now also see `moving to arctic`, `bringing back from arctic`, `waiting for destination`, `destination unreachable` and `destination error`.
+- A change to the collection's declared `equals` or `orderedBy` fields makes ezbase read every block that is away once more.
+
+### Agent prompt
+```
+Update this project to ezbase 1.34 (image ghcr.io/ezwrld/ezbase:1.34). GET {ezbase}/api/health must report "1.34". The SDK is unchanged; nothing to change in the app or rules.json.
+Don't go back to an older image while rows are away: bring them back first (UNDO below).
+
+Rows only leave the disk if you do the steps below. Do them only if the person running this project asked for arctic storage and gave you a bucket: on dev first, and on production only with their separate go.
+market_quotes, 30 and 90 days are the example; replace them with this project's collection and ages.
+
+TURN ON
+1. The collection must already be in cold storage and done packing: GET $EZBASE/api/cold shows its cold.rows and state null. If it isn't, follow the 1.29 prompt first.
+2. Take a backup, copy it off the machine, and write down the row count: GET $EZBASE/api/collections/market_quotes/stats -> count.
+3. Use a bucket that nothing else writes to, with an access key limited to that bucket. The endpoint must be https unless it is on a private network.
+   curl -X PUT -H "Authorization: Bearer $ADMIN_KEY" -H 'Content-Type: application/json' \
+     $EZBASE/api/cold/destination -d '{"endpoint":"https://…","bucket":"…","region":"…","accessKeyId":"…","secretAccessKey":"…"}'
+   The answer contains "key". Give it to the person running this project to keep somewhere safe, before step 4. It is not shown again.
+4. Pick arcticAfterDays past the age this app lists or aggregates in one request, because each block such a read touches is a request over the network.
+   curl -X PUT -H "Authorization: Bearer $ADMIN_KEY" -H 'Content-Type: application/json' \
+     $EZBASE/api/cold/collections/market_quotes -d '{"afterDays": 30, "arcticAfterDays": 90}'
+   If /data/cold.json is mounted read-only the call returns 409; edit the mounted file instead.
+
+WATCH
+- curl -s -H "Authorization: Bearer $ADMIN_KEY" $EZBASE/api/cold
+  state shows "moving to arctic", then "vacuuming", "rebuilding indexes" if the indexes shrank enough, then null. arctic.rows rises and cold.rows falls.
+  "destination unreachable" or "destination error" means nothing moves until it answers again; the server log has the reason.
+- When it finishes, /stats count must equal the count from step 2 plus rows created and minus rows deleted since.
+- Compare the app's save and read times with the hour before. Server-Timing shows arctic;desc="N requests, B bytes" on each read that went to the destination.
+- Check that the app shows an error it can live with when a read of old rows returns 503.
+- Back up with ezbase backups. A snapshot of the /data volume doesn't contain the rows that are away.
+- Keep room to restore one. Every row that is away or cold comes back hot: about as many bytes as `gunzip -c backup.tar.gz | wc -c` counts. If the server's disk can't hold that, tell the person running this project.
+
+UNDO
+- Back to cold storage on this disk: the same call with -d '{"afterDays": 30, "arcticAfterDays": null}'. All the way hot: -d '{"afterDays": null}'.
+  Wait for arctic.rows 0. Reads stay correct throughout.
+- Before running an older image: arctic.rows 0 for 1.29 to 1.33, cold.rows 0 as well for anything older.
+- Then DELETE $EZBASE/api/cold/destination, and empty the instance's folder in the bucket (destination.folder in GET /api/cold) once no instance made from a copy of this volume needs it.
+```
+
+---
+
 ## v1.33 — 2026-12-25
 
 A restart near the end of a packing pass no longer skips the vacuum and index rebuild that give the packed rows' space back. `GET /api/cold` and the console now say when packing waits for a vacuum, vacuums or rebuilds indexes. This only affects projects that use cold storage (`cold.json`).

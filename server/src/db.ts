@@ -1,11 +1,11 @@
 import { createHash } from 'node:crypto'
 import postgres from 'postgres'
 
-const sql = postgres(
-  process.env.DATABASE_URL ||
-    'postgresql://ezbase:ezbase@localhost:5432/ezbase',
-  { max: 50 }
-)
+/** A pool of its own, for work that must not take connections the rest of the API waits for. */
+export const connect = (max: number, idle_timeout?: number) =>
+  postgres(process.env.DATABASE_URL || 'postgresql://ezbase:ezbase@localhost:5432/ezbase', { max, idle_timeout })
+
+const sql = connect(50)
 
 const COLLECTION_RE = /^[a-zA-Z][a-zA-Z0-9_]{0,62}$/
 const RESERVED_PREFIXES = ['_ezbase_']

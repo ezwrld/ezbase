@@ -14,7 +14,7 @@ import { getRules, isRulesReadonly, writeRules, validateRules, type RulesFile } 
 import { getAuthFile, isAuthSettingsReadonly, validateAuthFile, writeAuthFile, type AuthFile } from './auth-settings.js'
 import { rebuildAuth } from './auth.js'
 import { generateId } from './id.js'
-import { coldBackupLines, coldEnabled, coldRowCount, takeCold } from './cold.js'
+import { coldBackupLines, coldEnabled, coldRowCount, coldSnapshot, takeCold } from './cold.js'
 
 const STORAGE_PATH = process.env.STORAGE_PATH || '/data/files'
 const BACKUP_PATH = process.env.BACKUP_PATH || `${STORAGE_PATH}/.backups`
@@ -168,7 +168,7 @@ async function writeHotRows(ws: fs.WriteStream, tx: typeof sql, database: string
 async function streamCollectionJsonl(ws: fs.WriteStream, database: string, collection: string) {
   if (!coldEnabled(database, collection)) return writeHotRows(ws, sql, database, collection)
   // Hot and cold rows in one snapshot, so a row moving between them is written exactly once.
-  await sql.begin('isolation level repeatable read', async (trx) => {
+  await coldSnapshot(database, collection, async (trx) => {
     await writeHotRows(ws, trx as unknown as typeof sql, database, collection)
     for await (const line of coldBackupLines(trx, database, collection)) await write(ws, line + '\n')
   })

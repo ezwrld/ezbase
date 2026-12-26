@@ -1,10 +1,10 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { AlertCircle, Check, ChevronRight, Copy, Loader2, Pencil, Radio, Trash2 } from 'lucide-react'
 import { useDocuments, type EzDocument } from '@/hooks/useDocuments'
 import { ago, api, ApiError, dbBase, num, TYPE_COLOR, typeOf } from '@/lib/api'
 import { Notice } from './ShapesTab'
-import { ColdStorage } from './ColdStorage'
+import { ColdStorage, type Stats } from './ColdStorage'
 
 export function cellText(value: unknown): string {
   if (value === undefined) return ''
@@ -20,6 +20,17 @@ export function DocumentsTab({ database, collection, docId, total }: Props) {
   const navigate = useNavigate()
   const { documents, loading, error } = useDocuments(database, collection, localStorage.getItem('ezbase_admin_key') || '')
   const base = `/data/${encodeURIComponent(database)}/${encodeURIComponent(collection)}/documents`
+
+  const statsUrl = `${dbBase(database)}/collections/${encodeURIComponent(collection)}/stats`
+  const [answer, setAnswer] = useState<{ url: string; stats: Stats } | null>(null)
+  const stats = answer?.url === statsUrl ? answer.stats : null
+  const loadStats = useCallback(() => api<Stats>(statsUrl).then((next) => setAnswer({ url: statsUrl, stats: next })).catch(() => {}), [statsUrl])
+  useEffect(() => {
+    loadStats()
+    const timer = setInterval(loadStats, 5000)
+    return () => clearInterval(timer)
+  }, [loadStats])
+  const count = stats?.count ?? total
 
   const columns = useMemo(() => {
     const counts = new Map<string, number>()
@@ -38,12 +49,12 @@ export function DocumentsTab({ database, collection, docId, total }: Props) {
     <div className="flex min-h-0 flex-1">
       <div className={`flex min-w-0 flex-col ${docId ? 'w-[55%] border-r border-zinc-200' : 'flex-1'}`}>
         <div className="flex items-center justify-between px-6 py-3 text-sm">
-          <span className="font-medium text-zinc-900">{total !== null ? `${num(total)} documents` : ' '}</span>
+          <span className="font-medium text-zinc-900">{count !== null ? `${num(count)} documents` : ' '}</span>
           <span className="flex items-center gap-1.5 text-xs text-emerald-600">
             <Radio className="h-3 w-3" /> Live · newest {Math.min(documents.length, 100)}
           </span>
         </div>
-        <ColdStorage database={database} collection={collection} />
+        {stats && <ColdStorage key={statsUrl} database={database} collection={collection} stats={stats} reload={loadStats} />}
         {loading && <Notice icon={<Loader2 className="h-4 w-4 animate-spin" />} text="Loading documents" />}
         {error && <Notice icon={<AlertCircle className="h-4 w-4" />} text={error} tone="error" />}
         {!loading && !error && documents.length === 0 && <Notice text="No documents" />}
