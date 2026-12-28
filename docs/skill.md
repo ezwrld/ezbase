@@ -359,11 +359,17 @@ realtime. Cold reads are slower; hot reads and writes are not.
   both pause while Postgres vacuums the collection (`waiting for vacuum`; an
   `ANALYZE` or an index build on it counts too). A large collection's first
   pass takes hours. Start it away from restarts and bulk writes.
-- After a pass the collection is vacuumed (`vacuuming`), and when the pass took
-  a tenth of its rows or more, its indexes are rebuilt (`rebuilding indexes`),
-  which gives their space back to the disk. A restart before that has finished
-  delays it: it runs once, about a minute after the start or at the end of the
-  resumed pass.
+- After a pass that packed a fifth of the hot rows or more, the table and its
+  indexes are rewritten without the empty space (`shrinking`), and the disk gets
+  it back. The rows are copied in the order of the collection's most-declared
+  `equals` field while reads and saves go on, then the copy takes the table's
+  place under a lock of a few milliseconds. Smaller passes add up until they
+  reach a fifth. A restart starts the shrink over about a minute later.
+- A shrink needs free disk for the copy while it runs: the rows still hot, their
+  indexes and up to 1 GB of write-ahead log. When that would leave less than 5%
+  of the disk free, `state` is `waiting for disk`, `disk` says how many bytes are
+  `needed` and how many are `free`, and it is checked again every hour. Until
+  then the collection is only vacuumed and its indexes rebuilt.
 - Updating, replacing, or deleting a cold row brings it back hot first.
 - A row found both hot and cold (left by an interrupted restore on 1.27/1.28)
   reads as its hot copy, the newer one, in every read and backup; deleting it
@@ -398,10 +404,10 @@ curl -X PUT -H "Authorization: Bearer $EZBASE_ADMIN_KEY" -H 'Content-Type: appli
   $EZBASE_URL/api/cold/collections/market_quotes -d '{"afterDays": 30}'
 ```
 
-Deleting rows does not shrink Postgres' files: the space is reused by new rows,
-so the table stops growing. `REINDEX INDEX CONCURRENTLY` shrinks indexes online;
-only `VACUUM FULL` (which locks the table while it rewrites it) shrinks the
-table file itself.
+Outside cold storage, deleting rows does not shrink Postgres' files: the space is
+reused by new rows, so the table stops growing. `REINDEX INDEX CONCURRENTLY`
+shrinks indexes online; only `VACUUM FULL` (which locks the table while it
+rewrites it) shrinks the table file itself.
 
 ### Aggregation
 
@@ -1088,7 +1094,7 @@ Upload request: `POST` with `multipart/form-data`, field name `file`. Returns `F
 
 | Method | Path | Description |
 |--------|------|-------------|
-| GET | `/cold` | `cold.json`, writable flag, and every declared or cold-holding collection: hot rows/bytes, cold rows/blocks/bytes, `conflicts` (rows a restore to hot found already hot, and when), state (`archiving`, `restoring`, `rekeying`, `waiting for vacuum`, `vacuuming`, `rebuilding indexes`, `waiting for index`, `paused: disk full`) |
+| GET | `/cold` | `cold.json`, writable flag, and every declared or cold-holding collection: hot rows/bytes, cold rows/blocks/bytes, `conflicts` (rows a restore to hot found already hot, and when), state (`archiving`, `restoring`, `rekeying`, `waiting for vacuum`, `vacuuming`, `rebuilding indexes`, `shrinking`, `waiting for disk`, `waiting for index`, `paused: disk full`), `disk` (`{ needed, free }` bytes while waiting for disk) |
 | PUT | `/cold` | Replace `cold.json` (409 if read-only); `{ "collections": {} }` brings every row back hot |
 | PUT | `/cold/collections/:col` | `{ "afterDays": n }` or `{ "afterDays": null }` (back hot) |
 

@@ -167,8 +167,10 @@ async function writeHotRows(ws: fs.WriteStream, tx: typeof sql, database: string
 
 async function streamCollectionJsonl(ws: fs.WriteStream, database: string, collection: string) {
   if (!coldEnabled(database, collection)) return writeHotRows(ws, sql, database, collection)
-  // Hot and cold rows in one snapshot, so a row moving between them is written exactly once.
+  // Hot and cold rows in one snapshot, so a row moving between them is written exactly once. The lock
+  // comes before the snapshot: a table that a shrink replaced after it would read as empty.
   await sql.begin('isolation level repeatable read', async (trx) => {
+    await trx.unsafe(`LOCK TABLE ${qualifiedTableName(database, collection)} IN ACCESS SHARE MODE`)
     await writeHotRows(ws, trx as unknown as typeof sql, database, collection)
     for await (const line of coldBackupLines(trx, database, collection)) await write(ws, line + '\n')
   })

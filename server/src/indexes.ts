@@ -174,8 +174,7 @@ async function sampleTarget(database: string, collection: string): Promise<numbe
   return Math.max(1, Math.floor(ANALYZE_SAMPLE_BYTES / (300 * bytes)))
 }
 
-async function setSampleTarget(database: string, collection: string, target: number) {
-  const table = qualifiedTableName(database, collection)
+export async function setSampleTarget(database: string, table: string, target: number) {
   const schema = schemaName(database)
   const targets = await sql<{ kind: string; name: string; attnum: number; current: number }[]>`
     SELECT 'column' AS kind, attname AS name, attnum, attstattarget AS current
@@ -246,7 +245,7 @@ async function applyTo(database: string, collection: string) {
 
   const added = await syncStatistics(database, collection)
   const hasStatistics = statisticsFor(database, collection).size > 0
-  await setSampleTarget(database, collection, hasStatistics ? await sampleTarget(database, collection) : -1)
+  await setSampleTarget(database, table, hasStatistics ? await sampleTarget(database, collection) : -1)
   if (built || added) await sql.unsafe(`ANALYZE ${table}`)
 }
 

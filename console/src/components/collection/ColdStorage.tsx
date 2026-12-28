@@ -2,17 +2,18 @@ import { useCallback, useEffect, useState } from 'react'
 import { Loader2, Pause, Snowflake } from 'lucide-react'
 import { api, bytes, dbBase, num } from '@/lib/api'
 
-type State = 'archiving' | 'restoring' | 'rekeying' | 'waiting for vacuum' | 'vacuuming' | 'rebuilding indexes' | 'waiting for index' | 'paused: disk full' | null
+type State = 'archiving' | 'restoring' | 'rekeying' | 'waiting for vacuum' | 'vacuuming' | 'shrinking' | 'waiting for disk' | 'rebuilding indexes' | 'waiting for index' | 'paused: disk full' | null
 type Stats = {
   count: number
   hot?: { rows: number; bytes: number }
   cold?: { rows: number; bytes: number; rawBytes: number; blocks: number }
   afterDays?: number | null
   state?: State
+  disk?: { needed: number; free: number } | null
   writable?: boolean
 }
 
-const WORKING: State[] = ['archiving', 'restoring', 'rekeying', 'vacuuming', 'rebuilding indexes']
+const WORKING: State[] = ['archiving', 'restoring', 'rekeying', 'vacuuming', 'shrinking', 'rebuilding indexes']
 
 const HOT = '#3f3f46'
 const COLD = '#7dd3fc'
@@ -163,6 +164,11 @@ export function ColdStorage({ database, collection }: { database: string; collec
           ) : stats.state === 'waiting for vacuum' ? (
             <span className="flex items-center gap-1.5 text-zinc-500">
               <Pause className="h-3 w-3" /> {stats.state}
+            </span>
+          ) : stats.state === 'waiting for disk' && stats.disk ? (
+            <span className="flex items-center gap-1.5 text-amber-700">
+              <Pause className="h-3 w-3" /> {stats.state}
+              <span className="font-mono tabular-nums">{bytes(stats.disk.free)} free / {bytes(stats.disk.needed)}</span>
             </span>
           ) : stats.state === 'waiting for index' ? (
             <span className="flex items-center gap-2 text-amber-700">
