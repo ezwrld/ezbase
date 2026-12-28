@@ -7,7 +7,7 @@ import {
   type Bound, type Directory, type Line, type Range, type Order as ColdOrder,
 } from './coldblocks.js'
 import { jsonPath, qualifiedTableName, schemaName, sql, validateCollectionName, validateDatabaseName } from './db.js'
-import { getDeclaredIndexes } from './indexes.js'
+import { getDeclaredIndexes, indexTurn } from './indexes.js'
 import { isSubquery, parseSubquery, type SubqueryAccess, type WhereClause } from './query.js'
 import type { AppliedFilter } from './rules.js'
 import { dropLeftovers, shrink } from './shrink.js'
@@ -2086,10 +2086,11 @@ async function maintenance<T>(fn: (conn: postgres.ReservedSql<{}>) => Promise<T>
 /**
  * Rebuilds a collection's indexes after a pass took a large share of its rows. Deleted rows only
  * free their index entries for reuse; REINDEX CONCURRENTLY writes compact copies and returns the
- * space to the disk without blocking reads or writes.
+ * space to the disk without blocking reads or writes. Each index is a turn of its own, so a changed
+ * indexes.json waits for one rebuild and not for all of them.
  */
 async function reindex(conn: postgres.ReservedSql<{}>, database: string, collection: string) {
-  await dropHalfBuilt(conn, database, collection)
+  await indexTurn(database, collection, () => dropHalfBuilt(conn, database, collection))
   const indexes = await conn<{ name: string; bytes: string }[]>`
     SELECT c.relname AS name, pg_relation_size(c.oid) AS bytes
     FROM pg_index i
@@ -2102,15 +2103,19 @@ async function reindex(conn: postgres.ReservedSql<{}>, database: string, collect
   let after = 0
   for (const { name, bytes } of indexes) {
     const index = `${schemaName(database)}."${name}"`
-    try {
-      await conn.unsafe(`REINDEX INDEX CONCURRENTLY ${index}`)
-      const [row] = await conn<{ bytes: string }[]>`SELECT pg_relation_size(${index}::regclass) AS bytes`
-      before += Number(bytes)
-      after += Number(row.bytes)
-    } catch (error) {
-      console.error(`ezbase: rebuilding ${database}.${name} failed:`, error)
-      await dropHalfBuilt(conn, database, collection)
-    }
+    await indexTurn(database, collection, async () => {
+      const [{ dropped }] = await conn<{ dropped: boolean }[]>`SELECT to_regclass(${index}) IS NULL AS dropped`
+      if (dropped) return
+      try {
+        await conn.unsafe(`REINDEX INDEX CONCURRENTLY ${index}`)
+        const [row] = await conn<{ bytes: string }[]>`SELECT pg_relation_size(${index}::regclass) AS bytes`
+        before += Number(bytes)
+        after += Number(row.bytes)
+      } catch (error) {
+        console.error(`ezbase: rebuilding ${database}.${name} failed:`, error)
+        await dropHalfBuilt(conn, database, collection)
+      }
+    })
   }
   if (before) console.log(`ezbase: rebuilt ${database}.${collection} indexes: ${before} → ${after} bytes`)
 }

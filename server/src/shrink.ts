@@ -186,12 +186,15 @@ export async function shrink(
       await opts.rest(started)
     }
     await conn.unsafe('DROP TABLE ezbase_order')
+    // The first read of new rows marks each one as committed, which writes every page again. A vacuum
+    // does that at its own pace; left to the first index build, it filled the disk's queue and held saves.
+    await conn.unsafe(`VACUUM ${copy}`)
 
     for (;;) {
       const parts = await matchParts(conn, database, hot, copy)
       await catchUp(conn, hot, copy, log, opts.rest)
       await setSampleTarget(database, copy, before.target)
-      await conn.unsafe(`VACUUM (ANALYZE) ${copy}`)
+      await conn.unsafe(`ANALYZE ${copy}`)
       const trade = tradeNames(database, collection, file, parts, before.options ?? [], opts.record(copy))
       let refused: string | null
       do {
