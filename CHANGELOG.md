@@ -28,23 +28,21 @@ After cold storage packs a collection's old rows, the disk gets their space back
 - **A restart of Postgres could stop cold storage until ezbase was restarted too.** When Postgres went away while a pass was pausing between two batches, the pass waited for an answer on a connection that no longer existed, and no later pass ran. The pass now fails and is tried again. Reads and saves were not affected.
 
 ### Measured
-15.6 million real market quotes, 7.9 million of them packed, in a container of 10 GiB on one Mac. One run on 1.33, which doesn't shrink, and one on 1.34 under the same load: 25 minutes at about 1,000 saves a second, then a normal one, with reads throughout. Both columns are the first 41 minutes, 1,617,745 saves; the shrink ran for 29 of them.
+15.6 million real market quotes, 7.9 million of them packed, in a container of 10 GiB on one Mac. One run on 1.33, which doesn't shrink, and one on 1.34 under the same load: 25 minutes at about 1,000 saves a second, then a normal one, with reads throughout. Both columns are the first 40 minutes, 1,615,417 saves; the shrink ran for 32 of them.
 
 | | 1.33 | 1.34 |
 |---|---|---|
-| Table and indexes, after the packing | 26.6 GB | 14.5 GB |
+| Table and indexes, after the packing | 26.6 GB | 14.4 GB |
 | Failed requests | 0 | 0 |
-| Saves: median, p99, slowest | 1.0, 9.4, 282 ms | 1.0, 7.7, 166 ms |
+| Saves: median, p99, slowest | 1.0, 9.4, 282 ms | 1.1, 9.6, 210 ms |
 | Saves over 500 ms | 0 | 0 |
-| Reads of a game's quotes: median, p95, slowest | 7, 87, 1,347 ms | 9, 256, 928 ms |
-| Reads of 10,000 quotes: median, p95, slowest | 71, 515, 1,521 ms | 164, 644, 989 ms |
-| All reads over 500 ms, of 27,716 | 31 | 45 |
+| Reads of a game's quotes: median, p95, slowest | 7, 90, 1,347 ms | 6, 69, 900 ms |
+| Reads of 10,000 quotes: median, p95, slowest | 71, 515, 1,521 ms | 74, 163, 774 ms |
+| All reads over 500 ms, of 27,351 | 31 | 19 |
 
-**Reads of thousands of rows are slower while a collection is packed and shrunk.** They waited for the disk, which the copy is using too. Before the shrink began, 31 reads took over 500 ms against 22 on 1.33. During it, 13 against 9 of the same 20,034, the slowest 695 ms against 750, and the median read of 10,000 quotes took 195 ms against 70.
+**Reads of thousands of rows can be slower while a collection shrinks**, because the copy uses the disk too. In this run none took over 500 ms while it did. In an earlier one, on a busier Mac and with `backend_flush_after` on from the start, 14 did, and the median read of 10,000 quotes took 174 ms. After a shrink, under the same 1,000 saves a second, 10,000 quotes took 65 ms against 69 on 1.33. Reading all quotes of a game with nothing in the cache takes 2,147 pages instead of 5,740, and 131 ms instead of 227 (median of the ten biggest games).
 
-After the shrink, under the same 1,000 saves a second, reads were level with 1.33 again: 65 ms against 69 for 10,000 quotes, 72 ms against 72 at the 99th percentile. Reading all quotes of a game with nothing in the cache takes 2,147 pages instead of 5,740, and 131 ms instead of 227 (median of the ten biggest games).
-
-The table was locked for 11.8 ms, for the trade of the names. While it ran, the shrink took up to 16.9 GB of disk. Afterwards all 15,724,299 rows were there: the hash over the 15.6 million the load didn't touch had not changed, and every row it added or overwrote held its last save.
+The table was locked for 12.5 ms, for the trade of the names. While it ran, the shrink took up to 15.7 GB of disk. In the earlier run all 15,724,299 rows were compared afterwards: the hash over the 15.6 million the load didn't touch had not changed, and every row it added or overwrote held its last save.
 
 ### Upgrade considerations
 - **Every collection that already has enough packed rows shrinks once after the upgrade.** It starts about a minute after the start, or at the end of the pass if one is under way. One collection shrinks at a time.
@@ -52,7 +50,7 @@ The table was locked for 11.8 ms, for the trade of the names. While it ran, the 
 - **Turning cold storage off after a shrink needs the space back.** The table grows to about its old size again. Check the free disk before you take a collection out of `cold.json`.
 - The new table gets the collection's indexes, statistics and storage settings. Anything else someone added to a `col_*` table by hand in Postgres, such as grants, triggers or foreign keys, is not carried over, and a view on it keeps the old table from being dropped.
 - Postgres' own counters for the table and its indexes, such as the reads per index in the Indexes tab, start again at zero.
-- Don't go back to an older version while `state` is `shrinking`. If it happened, saves still work but a leftover trigger and tables stay until 1.34 runs again and removes them. At any other time going back needs nothing.
+- Don't go back to an older version while `state` is `shrinking`. If it happened, saves still work, but a leftover trigger and tables and `backend_flush_after` stay until 1.34 runs again and clears them. At any other time going back needs nothing.
 - A changed `indexes.json` takes effect later when an index of that collection is being rebuilt: after that one index, which takes minutes on a big collection. The request that saves the file returns at once.
 - Code that compares `state` from `GET /api/cold` can now see `shrinking` and `waiting for disk`.
 
