@@ -15,6 +15,7 @@ import { storageRoutes } from './storage.js'
 import { backupRoutes } from './backups.js'
 import { analyticsMiddleware, analyticsRoutes, initAnalytics } from './analytics.js'
 import { ColdReadTooLarge, initCold, watchCold } from './cold.js'
+import { initPageCache } from './pagecache.js'
 
 const { basePath } = getPublicUrl()
 const app = basePath ? new Hono().basePath(basePath) : new Hono()
@@ -86,6 +87,7 @@ watchAuthSettings(() => rebuildAuth())
 await Promise.all([init(), initPubSub(), initAuth(), initAnalytics()])
 await initCold()
 watchCold()
+await initPageCache()
 
 console.log(`ezbase running on :${port}`)
 

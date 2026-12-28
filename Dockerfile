@@ -30,6 +30,7 @@ RUN apt-get update \
     && apt-get update \
     && apt-get install -y --no-install-recommends \
        postgresql-16 \
+       postgresql-16-pgfincore \
        nginx \
        supervisor \
     && rm -rf /var/lib/apt/lists/*

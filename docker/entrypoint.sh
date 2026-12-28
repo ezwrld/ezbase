@@ -20,6 +20,9 @@ su postgres -c "psql -tc \"SELECT 1 FROM pg_database WHERE datname='ezbase'\" | 
 # The server turns this setting on while it shrinks a table, and off again.
 su postgres -c "psql -d ezbase -c 'GRANT ALTER SYSTEM ON PARAMETER backend_flush_after TO ezbase' -c 'GRANT EXECUTE ON FUNCTION pg_reload_conf() TO ezbase'"
 
+# server/src/pagecache.ts
+su postgres -c "psql -d ezbase -c 'CREATE EXTENSION IF NOT EXISTS pgfincore'"
+
 # Stop postgres — supervisord will manage it from here
 su postgres -c "/usr/lib/postgresql/16/bin/pg_ctl -D /data/postgres stop -w"
 
