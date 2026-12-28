@@ -24,7 +24,7 @@ After cold storage packs a collection's old rows, the disk gets their space back
 
 ### Fixed
 - **A change to `indexes.json` during an index rebuild could end in a deadlock.** ezbase checks the declared indexes on every change and once an hour, and drops the ones that aren't declared. That included the half-built index a cold storage rebuild was working on. The two waited for each other until Postgres cancelled the rebuild, and that index kept its size. They now take turns: a change waits for the index being rebuilt, not for all of them.
-- **Saves could wait a second or more for the disk under heavy writes.** Pages that Postgres pushed out of its own cache piled up in the system's page cache, up to 1.1 GB in our test, and went to the disk together. Postgres now hands them over as it writes them (`backend_flush_after=256kB` on its command line in the image). The price is that a read of thousands of rows that finds the cache full of unwritten pages now writes them itself, so the biggest reads got slower. See below.
+- **Saves could wait a second or more for the disk under heavy writes.** Pages that Postgres pushed out of its own cache piled up in the system's page cache, up to 1.1 GB in our test, and went to the disk together. Postgres now hands them over as it writes them (`backend_flush_after=256kB` on its command line in the image). In our runs this went together with more slow reads of thousands of rows while a collection is being packed: 31 and 35 over 500 ms in the first nine minutes of two runs with it, 18 to 25 in four without. This applies to every instance, with or without cold storage.
 
 ### Measured
 15.6 million real market quotes, 7.9 million of them packed, in a container of 10 GiB on one Mac. One run on 1.33, which doesn't shrink, and one on 1.34 under the same load: 25 minutes at about 1,000 saves a second, then a normal one, with reads throughout. Both columns are the first 41 minutes, 1,617,745 saves; the shrink ran for 29 of them.
@@ -38,6 +38,10 @@ After cold storage packs a collection's old rows, the disk gets their space back
 | Reads of a game's quotes: median, p95, slowest | 7, 87, 1,347 ms | 9, 256, 928 ms |
 | Reads of 10,000 quotes: median, p95, slowest | 71, 515, 1,521 ms | 164, 644, 989 ms |
 | All reads over 500 ms, of 27,716 | 31 | 45 |
+
+**Reads of thousands of rows are slower while a collection is packed and shrunk.** They waited for the disk, which the copy is using too. Before the shrink began, 31 reads took over 500 ms against 22 on 1.33. During it, 13 against 9 of the same 20,034, the slowest 695 ms against 750, and the median read of 10,000 quotes took 195 ms against 70.
+
+After the shrink, under the same 1,000 saves a second, reads were level with 1.33 again: 65 ms against 69 for 10,000 quotes, 72 ms against 72 at the 99th percentile. Reading all quotes of a game with nothing in the cache takes 2,147 pages instead of 5,740, and 131 ms instead of 227 (median of the ten biggest games).
 
 The table was locked for 11.8 ms, for the trade of the names. While it ran, the shrink took up to 16.9 GB of disk. Afterwards all 15,724,299 rows were there: the hash over the 15.6 million the load didn't touch had not changed, and every row it added or overwrote held its last save.
 
