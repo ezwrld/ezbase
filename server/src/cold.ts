@@ -2017,7 +2017,9 @@ async function reclaim(database: string, collection: string) {
   if (owed) activity.set(key, { state: 'vacuuming', since: Date.now() })
   try {
     await maintenance(async (conn) => {
-      await conn.unsafe(`SET vacuum_cost_delay = '2ms'; SET vacuum_cost_limit = 200`)
+      // Pages go to the disk as they are written. Left to the system they piled up to about 1 GB, and
+      // went out at once.
+      await conn.unsafe(`SET vacuum_cost_delay = '2ms'; SET vacuum_cost_limit = 200; SET backend_flush_after = '1MB'`)
       if (owed) {
         await conn.unsafe(`ANALYZE ${hot}`)
         await conn.unsafe(`ANALYZE ${cold}`)
