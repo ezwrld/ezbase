@@ -42,7 +42,7 @@ After cold storage packs a collection's old rows, the disk gets their space back
 
 **Reads of thousands of rows can be slower while a collection shrinks**, because the copy uses the disk too. In this run none took over 500 ms while it did. In an earlier one, on a busier Mac and with `backend_flush_after` on from the start, 14 did, and the median read of 10,000 quotes took 174 ms. After a shrink, under the same 1,000 saves a second, 10,000 quotes took 65 ms against 69 on 1.33. Reading all quotes of a game with nothing in the cache takes 2,147 pages instead of 5,740, and 131 ms instead of 227 (median of the ten biggest games).
 
-The table was locked for 12.5 ms, for the trade of the names. While it ran, the shrink took up to 15.7 GB of disk. In the earlier run all 15,724,299 rows were compared afterwards: the hash over the 15.6 million the load didn't touch had not changed, and every row it added or overwrote held its last save.
+The table was locked for 12.5 ms, for the trade of the names. While it ran, the shrink took up to 15.7 GB of disk. Afterwards all 15,723,424 rows were there: the hash over the 15.6 million the load didn't touch had not changed, and every row it added held its last save.
 
 ### Upgrade considerations
 - **Every collection that already has enough packed rows shrinks once after the upgrade.** It starts about a minute after the start, or at the end of the pass if one is under way. One collection shrinks at a time.
