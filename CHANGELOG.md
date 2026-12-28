@@ -13,6 +13,67 @@ Pin a release tag (`ghcr.io/ezwrld/ezbase:1.17`) to control when you take upgrad
 
 ---
 
+## v1.34 — 2026-12-28
+
+After cold storage packs a collection's old rows, the disk gets their space back. The table and its indexes are rewritten without the empty space while the project keeps reading and saving. This only affects projects that use cold storage (`cold.json`).
+
+### Added
+- **A packed collection's table shrinks.** Until now only its indexes did: the table kept its size, and the empty space inside could only be used by new rows of the same collection. When the rows packed since the last shrink reach a fifth of the collection's hot rows, ezbase copies the hot rows into a new table, builds the same indexes on it, copies what was saved meanwhile, and puts it in the old one's place. Smaller passes add up until they reach a fifth. There is nothing to set.
+- The rows are copied in the order of the collection's most-declared `equals` field, so rows that are read together are next to each other on the disk.
+- `state` in `GET /api/cold`, the collection's stats and the Documents tab show `shrinking`. When the disk has no room for the copy they show `waiting for disk`, and the new `disk` field says how many bytes are `needed` and how many are `free`.
+
+### Fixed
+- **A change to `indexes.json` during an index rebuild could end in a deadlock.** ezbase checks the declared indexes on every change and once an hour, and drops the ones that aren't declared. That included the half-built index a cold storage rebuild was working on. The two waited for each other until Postgres cancelled the rebuild, and that index kept its size. They now take turns: a change waits for the index being rebuilt, not for all of them.
+- **Saves could wait a second or more for the disk under heavy writes.** Pages that Postgres pushed out of its own cache piled up in the system's page cache, up to 1.1 GB in our test, and went to the disk together. Postgres now hands them over as it writes them (`backend_flush_after=256kB` on its command line in the image). The price is that a read of thousands of rows that finds the cache full of unwritten pages now writes them itself, so the biggest reads got slower. See below.
+
+### Measured
+15.6 million real market quotes, 7.9 million of them packed, in a container of 10 GiB on one Mac. One run on 1.33, which doesn't shrink, and one on 1.34 under the same load: 25 minutes at about 1,000 saves a second, then a normal one, with reads throughout. Both columns are the first 41 minutes, 1,617,745 saves; the shrink ran for 29 of them.
+
+| | 1.33 | 1.34 |
+|---|---|---|
+| Table and indexes, after the packing | 26.6 GB | 14.5 GB |
+| Failed requests | 0 | 0 |
+| Saves: median, p99, slowest | 1.0, 9.4, 282 ms | 1.0, 7.7, 166 ms |
+| Saves over 500 ms | 0 | 0 |
+| Reads of a game's quotes: median, p95, slowest | 7, 87, 1,347 ms | 9, 256, 928 ms |
+| Reads of 10,000 quotes: median, p95, slowest | 71, 515, 1,521 ms | 164, 644, 989 ms |
+| All reads over 500 ms, of 27,716 | 31 | 45 |
+
+The table was locked for 11.8 ms, for the trade of the names. While it ran, the shrink took up to 16.9 GB of disk. Afterwards all 15,724,299 rows were there: the hash over the 15.6 million the load didn't touch had not changed, and every row it added or overwrote held its last save.
+
+### Upgrade considerations
+- **Every collection that already has enough packed rows shrinks once after the upgrade.** It starts about a minute after the start, or at the end of the pass if one is under way. One collection shrinks at a time.
+- **A shrink needs free disk while it runs**: room for the rows still hot, their indexes, and up to `max_wal_size` (1 GB) of write-ahead log. It only starts when 5% of the disk stays free after that. Otherwise the collection is vacuumed and its indexes rebuilt as before, `state` is `waiting for disk`, and ezbase checks again every hour.
+- **Turning cold storage off after a shrink needs the space back.** The table grows to about its old size again. Check the free disk before you take a collection out of `cold.json`.
+- The new table gets the collection's indexes, statistics and storage settings. Anything else someone added to a `col_*` table by hand in Postgres, such as grants, triggers or foreign keys, is not carried over, and a view on it keeps the old table from being dropped.
+- `backend_flush_after` on Postgres' command line wins over the same setting in `postgresql.conf`. A project that starts Postgres with its own supervisord config or command has to add it there.
+- Postgres' own counters for the table and its indexes, such as the reads per index in the Indexes tab, start again at zero.
+- Don't go back to an older version while `state` is `shrinking`. If it happened, saves still work but a leftover trigger and tables stay until 1.34 runs again and removes them. At any other time going back needs nothing.
+- A changed `indexes.json` takes effect later when an index of that collection is being rebuilt: after that one index, which takes minutes on a big collection. The request that saves the file returns at once.
+- Code that compares `state` from `GET /api/cold` can now see `shrinking` and `waiting for disk`.
+
+### Agent prompt
+```
+Update this project to ezbase 1.34 (image ghcr.io/ezwrld/ezbase:1.34). GET {ezbase}/api/health must report "1.34". The SDK is unchanged; nothing to change in the app, indexes.json, cold.json or rules.json.
+If this instance has no cold.json and no packed rows, that is all.
+
+If it packs rows into cold storage:
+1. Before the update, write down each packed collection's table and index size and the free disk (for a database other than default, use db_<database>):
+docker exec <ezbase container> psql postgresql://ezbase:ezbase@localhost:5432/ezbase -c "select pg_size_pretty(pg_table_size('db_default.\"col_<collection>\"')) as table, pg_size_pretty(pg_indexes_size('db_default.\"col_<collection>\"')) as indexes"
+docker exec <ezbase container> df -h /data
+Also check that nobody added grants, triggers, foreign keys or views to a packed collection's table by hand. If someone did, stop and report it.
+2. Update. About a minute after the start, or when the pass under way ends, "state" goes to "shrinking" for one collection at a time. Follow it with:
+curl -s {ezbase}/api/cold -H "Authorization: Bearer <admin key>"
+On a big collection this takes about half an hour for a 30 GB table while the project is busy. A restart starts it over and loses nothing.
+3. If "state" is "waiting for disk", "disk" says how many bytes are needed and how many are free. Report both numbers. The collection works as before and is checked again every hour.
+4. When it is done, the log has the size before and after and how long the table was locked:
+docker exec <ezbase container> grep -ah "ezbase: shrank" /var/log/supervisor/server.log
+Compare the sizes with step 1, and check that the app's own reads of that collection return what they did.
+If the log says "ezbase: cold storage pass failed" instead, report that line.
+```
+
+---
+
 ## v1.33 — 2026-12-25
 
 A restart near the end of a packing pass no longer skips the vacuum and index rebuild that give the packed rows' space back. `GET /api/cold` and the console now say when packing waits for a vacuum, vacuums or rebuilds indexes. This only affects projects that use cold storage (`cold.json`).
