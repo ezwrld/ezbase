@@ -42,6 +42,8 @@ After cold storage packs a collection's old rows, the disk gets their space back
 
 **Reads of thousands of rows can be slower while a collection shrinks**, because the copy uses the disk too. In this run none took over 500 ms while it did. In an earlier one, on a busier Mac and with `backend_flush_after` on from the start, 14 did, and the median read of 10,000 quotes took 174 ms. After a shrink, under the same 1,000 saves a second, 10,000 quotes took 65 ms against 69 on 1.33. Reading all quotes of a game with nothing in the cache takes 2,147 pages instead of 5,740, and 131 ms instead of 227 (median of the ten biggest games).
 
+**On a server with a slower disk it took longer and slowed big reads more** (added after the release): 72 minutes for a 35 GB table with 12 million unpacked rows, against 32 minutes here for 7.9 million. While rows were copied and the new table was vacuumed and indexed, 32 of 1,256 reads of up to 10,000 rows took over 500 ms, the slowest about 2 seconds. Before and after, none did. No save failed, and the slowest took 222 ms.
+
 The table was locked for 12.5 ms, for the trade of the names. While it ran, the shrink took up to 15.7 GB of disk. Afterwards all 15,723,424 rows were there: the hash over the 15.6 million the load didn't touch had not changed, and every row it added held its last save.
 
 ### Upgrade considerations
@@ -66,7 +68,7 @@ docker exec <ezbase container> df -h /data
 Also check that nobody added grants, triggers, foreign keys or views to a packed collection's table by hand. If someone did, stop and report it.
 2. Update. About a minute after the start, or when the pass under way ends, "state" goes to "shrinking" for one collection at a time. Follow it with:
 curl -s {ezbase}/api/cold -H "Authorization: Bearer <admin key>"
-On a big collection this takes about half an hour for a 30 GB table while the project is busy. A restart starts it over and loses nothing.
+The time depends on the rows still unpacked and on the disk: 7.9 million took 32 minutes on a fast disk and 12 million took 72 minutes on a server. Reads of thousands of rows can take up to about 2 seconds until it is done, so start it at a quiet time. A restart starts it over and loses nothing.
 3. If "state" is "waiting for disk", "disk" says how many bytes are needed and how many are free. Report both numbers. The collection works as before and is checked again every hour.
 4. When it is done, the log has the size before and after and how long the table was locked:
 docker exec <ezbase container> grep -ah "ezbase: shrank" /var/log/supervisor/server.log
