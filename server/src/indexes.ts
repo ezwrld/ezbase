@@ -174,8 +174,7 @@ async function sampleTarget(database: string, collection: string): Promise<numbe
   return Math.max(1, Math.floor(ANALYZE_SAMPLE_BYTES / (300 * bytes)))
 }
 
-async function setSampleTarget(database: string, collection: string, target: number) {
-  const table = qualifiedTableName(database, collection)
+export async function setSampleTarget(database: string, table: string, target: number) {
   const schema = schemaName(database)
   const targets = await sql<{ kind: string; name: string; attnum: number; current: number }[]>`
     SELECT 'column' AS kind, attname AS name, attnum, attstattarget AS current
@@ -200,6 +199,19 @@ async function setSampleTarget(database: string, collection: string, target: num
 
 const dropIndex = (database: string, name: string) =>
   sql.unsafe(`DROP INDEX CONCURRENTLY IF EXISTS ${schemaName(database)}."${name}"`)
+
+const turns = new Map<string, Promise<unknown>>()
+
+/**
+ * Runs index work on a collection after what is already running or waiting on it. A drop and a
+ * concurrent rebuild of the same index wait for each other until Postgres kills one of them.
+ */
+export function indexTurn<T>(database: string, collection: string, work: () => Promise<T>): Promise<T> {
+  const key = `${database}/${collection}`
+  const turn = (turns.get(key) ?? Promise.resolve()).then(work)
+  turns.set(key, turn.catch(() => {}))
+  return turn
+}
 
 /** Makes one collection's indexes match indexes.json: build what is declared, then drop the rest. */
 async function applyTo(database: string, collection: string) {
@@ -246,7 +258,7 @@ async function applyTo(database: string, collection: string) {
 
   const added = await syncStatistics(database, collection)
   const hasStatistics = statisticsFor(database, collection).size > 0
-  await setSampleTarget(database, collection, hasStatistics ? await sampleTarget(database, collection) : -1)
+  await setSampleTarget(database, table, hasStatistics ? await sampleTarget(database, collection) : -1)
   if (built || added) await sql.unsafe(`ANALYZE ${table}`)
 }
 
@@ -273,7 +285,7 @@ function apply(target?: { database: string; collection: string }) {
   chain = chain.then(async () => {
     if (!managed) return
     for (const { database, collection } of target ? [target] : await collectionTables()) {
-      await applyTo(database, collection)
+      await indexTurn(database, collection, () => applyTo(database, collection))
     }
   }).catch((error) => console.error('ezbase: applying indexes.json failed:', error))
   return chain

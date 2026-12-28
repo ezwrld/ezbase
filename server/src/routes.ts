@@ -538,6 +538,7 @@ function collectionRoutes(getDatabase: (c: Context) => string) {
       cold: { rows: status.cold.rows, bytes: status.cold.bytes, rawBytes: status.cold.rawBytes, blocks: status.cold.blocks },
       afterDays: status.afterDays,
       state: status.state,
+      disk: status.disk,
       writable: getColdFile().writable,
     })
   })

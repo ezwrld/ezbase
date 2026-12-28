@@ -7,9 +7,10 @@ import {
   type Bound, type Directory, type Line, type Range, type Order as ColdOrder,
 } from './coldblocks.js'
 import { jsonPath, qualifiedTableName, schemaName, sql, validateCollectionName, validateDatabaseName } from './db.js'
-import { getDeclaredIndexes } from './indexes.js'
+import { getDeclaredIndexes, indexTurn } from './indexes.js'
 import { isSubquery, parseSubquery, type SubqueryAccess, type WhereClause } from './query.js'
 import type { AppliedFilter } from './rules.js'
+import { dropLeftovers, shrink, stopFlushing } from './shrink.js'
 
 /**
  * Cold storage. /data/cold.json names collections whose old rows are packed into
@@ -50,6 +51,11 @@ const VACUUM_POLL_MS = 5_000
 const GRACE_MS = 60_000
 const MIN_FREE_FRACTION = 0.1
 const REINDEX_FRACTION = 0.1
+// A table is rewritten once this share of its rows was packed since the last time.
+const SHRINK_FRACTION = 0.2
+// The share of the disk a shrink always leaves free.
+const SHRINK_FREE_FRACTION = 0.05
+const RECLAIM_RETRY_MS = 5 * 60_000
 // Rows packed together, sorted by the collection's main equality field, so one game's rows share a few blocks
 // instead of one block per hour of its life (Aura's quotes: p95 3 blocks per game, was 71).
 const WINDOW_ROWS = 1 << 20
@@ -75,8 +81,9 @@ const conflicts = new Map<string, Conflicts>()
 const declaredSince = new Map<string, number>()
 const lastPass = new Map<string, number>()
 type Activity = {
-  state: 'archiving' | 'restoring' | 'rekeying' | 'waiting for vacuum' | 'vacuuming' | 'rebuilding indexes' | 'waiting for index' | 'paused: disk full'
+  state: 'archiving' | 'restoring' | 'rekeying' | 'waiting for vacuum' | 'vacuuming' | 'shrinking' | 'waiting for disk' | 'rebuilding indexes' | 'waiting for index' | 'paused: disk full'
   since: number
+  disk?: { needed: number; free: number }
 }
 const activity = new Map<string, Activity>()
 let chain: Promise<void> = Promise.resolve()
@@ -233,6 +240,7 @@ async function ensureColdTable(database: string) {
   const table = coldTable(database)
   await sql.unsafe(`CREATE TABLE IF NOT EXISTS ${conflictTable(database)} (collection TEXT PRIMARY KEY, rows BIGINT NOT NULL, last_at BIGINT NOT NULL)`)
   await sql.unsafe(`CREATE TABLE IF NOT EXISTS ${reclaimedTable(database)} (collection TEXT PRIMARY KEY, archived_at BIGINT NOT NULL)`)
+  await sql.unsafe(`ALTER TABLE ${reclaimedTable(database)} ADD COLUMN IF NOT EXISTS shrunk_at BIGINT, ADD COLUMN IF NOT EXISTS row_bytes DOUBLE PRECISION`)
   const [{ exists }] = await sql<{ exists: boolean }[]>`SELECT to_regclass(${table}) IS NOT NULL AS exists`
   if (!exists) await createColdTable(database)
   const [{ pieced }] = await sql<{ pieced: boolean }[]>`
@@ -285,7 +293,10 @@ async function createColdTable(database: string) {
 /** Rows a restore found both hot and cold, per collection: the hot copy was kept. Survives restarts and recreated containers. */
 const conflictTable = (database: string) => `${schemaName(database)}."_ezbase_cold_conflicts"`
 
-/** Per collection, the newest block whose rows' space the hot table and its indexes have given back. */
+/**
+ * Per collection, the newest block whose rows' space was given back for reuse (`archived_at`) and to the
+ * disk (`shrunk_at`), and the table's bytes per row right after it last shrank.
+ */
 const reclaimedTable = (database: string) => `${schemaName(database)}."_ezbase_cold_reclaimed"`
 
 async function recordConflicts(tx: Tx, database: string, collection: string, rows: number) {
@@ -1061,18 +1072,25 @@ async function thawBlock(database: string, collection: string): Promise<{ rows: 
 
 // ── Reads ────────────────────────────────────────────────────────
 
-/** Reads in one snapshot, its BEGIN going out in the same write as the first statement and its COMMIT not waited for. */
-async function inSnapshot<T>(read: (tx: Tx) => Promise<T>): Promise<T> {
+/**
+ * Reads in one snapshot, its BEGIN going out in the same write as the first statement and its COMMIT not
+ * waited for. The hot tables are locked before the snapshot is taken: one that a shrink replaced after it
+ * would read as empty.
+ */
+async function inSnapshot<T>(database: string, collections: string[], read: (tx: Tx) => Promise<T>): Promise<T> {
   const conn = await sql.reserve()
   const tx = conn as unknown as Tx
   const end = (statement: string) => tx.unsafe(statement).then(() => conn.release(), () => conn.release())
-  tx.unsafe('BEGIN ISOLATION LEVEL REPEATABLE READ').catch(() => {})
+  const tables = collections.map((collection) => qualifiedTableName(database, collection)).join(', ')
+  const opened = tx.unsafe(`BEGIN ISOLATION LEVEL REPEATABLE READ; LOCK TABLE ${tables} IN ACCESS SHARE MODE`)
+  opened.catch(() => {})
   try {
     const out = await read(tx)
     end('COMMIT')
     return out
   } catch (error) {
     end('ROLLBACK')
+    await opened
     throw error
   }
 }
@@ -1087,7 +1105,7 @@ export async function readDoc(database: string, collection: string, id: string):
     if (row || !maybeCold()) return row ?? null
   }
   if (!(await hasColdTable(database))) return (await hotRow(sql as unknown as Tx)) ?? null
-  return inSnapshot(async (tx) => {
+  return inSnapshot(database, [collection], async (tx) => {
     const [row, heads] = await Promise.all([hotRow(tx), blocksWith(tx, database, collection, [id], HEAD_COLUMNS)])
     return row ?? (await rowsOf(tx, database, heads, [id]))[0] ?? null
   })
@@ -1339,12 +1357,7 @@ export class ColdReadTooLarge extends Error {}
 
 /** Raw text one read may load: a quarter of the free disk, so cold reads can never fill it. */
 function tempBudget(): { left: number } {
-  try {
-    const stat = fs.statfsSync(DATA_DIR)
-    return { left: (stat.bavail * stat.bsize) / 4 }
-  } catch {
-    return { left: Infinity }
-  }
+  return { left: freeDisk().free / 4 }
 }
 
 const tempRows = (temp: string) =>
@@ -1657,7 +1670,7 @@ export async function coldQuery<T>(
     if (moving === 0 && moves === seen) return { result, cold: info(0, 0, 0) }
   }
 
-  return inSnapshot(async (tx) => {
+  return inSnapshot(database, [...groups.keys()], async (tx) => {
     const hotTable = qualifiedTableName(database, main)
     const hotSource = `(SELECT id, data, created_at, updated_at FROM pg_temp.ezbase_hot) AS docs`
     const createHot = () => tx.unsafe(`CREATE TEMP TABLE ezbase_hot (id text, data jsonb COMPRESSION lz4, created_at bigint, updated_at bigint) ON COMMIT DROP`)
@@ -1895,13 +1908,18 @@ async function vacuuming(database: string, collection: string): Promise<boolean>
   return rows.length > 0
 }
 
-function diskTooFull(): boolean {
+function freeDisk(): { free: number; total: number } {
   try {
     const stat = fs.statfsSync(DATA_DIR)
-    return stat.bavail / stat.blocks < MIN_FREE_FRACTION
+    return { free: stat.bavail * stat.bsize, total: stat.blocks * stat.bsize }
   } catch {
-    return false
+    return { free: Infinity, total: Infinity }
   }
+}
+
+function diskTooFull(): boolean {
+  const { free, total } = freeDisk()
+  return free / total < MIN_FREE_FRACTION
 }
 
 async function archive(database: string, collection: string, afterDays: number) {
@@ -1974,36 +1992,81 @@ async function archive(database: string, collection: string, afterDays: number) 
 }
 
 /**
- * Gives back the space of the rows packed since this last finished: a vacuum, and an index rebuild when
- * they were a large share of the collection. What is owed is read from the blocks, so a restart during
- * the pass, the vacuum or the rebuild only delays it. It runs before the next collection starts, at
- * autovacuum's pace: unthrottled, or overlapping the autovacuums of several freshly archived tables,
- * the write-back held every commit behind it.
+ * Gives back the space of the rows packed since this last finished: the table is rewritten without its
+ * empty pages when they are a large share of it, and otherwise vacuumed, with an index rebuild when
+ * enough rows left. What is owed is read from the blocks, so a restart during any of it only delays it.
+ * It runs before the next collection starts, at autovacuum's pace: unthrottled, or overlapping the
+ * autovacuums of several freshly archived tables, the write-back held every commit behind it.
  */
 async function reclaim(database: string, collection: string) {
-  const [{ rows, newest }] = await sql.unsafe<{ rows: number; newest: string | null }[]>(
-    `SELECT sum(rows)::float8 AS rows, max(archived_at) AS newest FROM ${coldTable(database)}
-     WHERE collection = $1 AND archived_at > coalesce((SELECT archived_at FROM ${reclaimedTable(database)} WHERE collection = $1), 0)`, [collection])
-  if (newest === null) return
+  const cold = coldTable(database)
+  const reclaimed = reclaimedTable(database)
+  const [packed] = await sql.unsafe<{ newest: string; owed: number; since: number; row_bytes: number | null }[]>(
+    `SELECT max(b.archived_at) AS newest,
+            coalesce(sum(b.rows) FILTER (WHERE b.archived_at > coalesce(r.archived_at, 0)), 0)::float8 AS owed,
+            coalesce(sum(b.rows) FILTER (WHERE b.archived_at > coalesce(r.shrunk_at, 0)), 0)::float8 AS since,
+            r.row_bytes
+     FROM ${cold} b LEFT JOIN ${reclaimed} r ON r.collection = b.collection
+     WHERE b.collection = $1 GROUP BY r.row_bytes`, [collection])
+  if (!packed?.since) return
+  const { newest, owed, since } = packed
   const key = keyOf(database, collection)
   const hot = qualifiedTableName(database, collection)
-  activity.set(key, { state: 'vacuuming', since: Date.now() })
+  const declared = () => present && collection in file.collections
+  let waiting: Activity['disk']
+  if (owed) activity.set(key, { state: 'vacuuming', since: Date.now() })
   try {
     await maintenance(async (conn) => {
       await conn.unsafe(`SET vacuum_cost_delay = '2ms'; SET vacuum_cost_limit = 200`)
-      await conn.unsafe(`VACUUM (ANALYZE) ${hot}`)
-      await conn.unsafe(`ANALYZE ${coldTable(database)}`)
-      const [left] = await conn<{ rows: number }[]>`SELECT greatest(reltuples, 0)::float8 AS rows FROM pg_class WHERE oid = ${hot}::regclass`
-      if (rows < (left.rows + rows) * REINDEX_FRACTION) return
-      activity.set(key, { state: 'rebuilding indexes', since: Date.now() })
-      await reindex(conn, database, collection)
+      if (owed) {
+        await conn.unsafe(`ANALYZE ${hot}`)
+        await conn.unsafe(`ANALYZE ${cold}`)
+      }
+      const [now] = await conn<{ rows: number; table: number; indexes: number; wal: number }[]>`
+        SELECT greatest(reltuples, 0)::float8 AS rows, pg_table_size(oid)::float8 AS table, pg_indexes_size(oid)::float8 AS indexes,
+               pg_size_bytes(current_setting('max_wal_size'))::float8 AS wal
+        FROM pg_class WHERE oid = ${hot}::regclass`
+      const grown = packed.row_bytes === null || now.table * (1 - SHRINK_FRACTION) >= now.rows * packed.row_bytes
+      if (since >= (now.rows + since) * SHRINK_FRACTION && grown) {
+        // The copy and its indexes, the list of rows in their new order, and the WAL kept for the next checkpoint.
+        const needed = Math.round(
+          (packed.row_bytes === null ? now.table * now.rows / (now.rows + since) : now.rows * packed.row_bytes)
+          + now.indexes * now.rows / (now.rows + owed) + now.rows * 150 + now.wal)
+        const disk = freeDisk()
+        if (disk.free - needed >= disk.total * SHRINK_FREE_FRACTION) {
+          activity.set(key, { state: 'shrinking', since: Date.now() })
+          const done = await shrink(conn, database, collection, clusterField(collection), {
+            proceed: () => declared() && freeDisk().free >= disk.total * SHRINK_FREE_FRACTION,
+            rest: (t0) => rest(database, collection, t0, 4),
+            record: (copy) => `
+              INSERT INTO ${reclaimed} (collection, archived_at, shrunk_at, row_bytes)
+              SELECT '${collection}', ${newest}, ${newest}, CASE WHEN reltuples >= 1000 THEN pg_table_size(oid) / reltuples END
+              FROM pg_class WHERE oid = '${copy}'::regclass
+              ON CONFLICT (collection) DO UPDATE SET archived_at = EXCLUDED.archived_at, shrunk_at = EXCLUDED.shrunk_at, row_bytes = EXCLUDED.row_bytes`,
+          })
+          if (done || !declared()) return
+        }
+        waiting = { needed, free: freeDisk().free }
+        console.warn(`ezbase: ${database}.${collection} needs ${needed} bytes of disk to shrink, ${waiting.free} are free`)
+      }
+      if (!owed) return
+      activity.set(key, { state: 'vacuuming', since: Date.now() })
+      await conn.unsafe(`VACUUM ${hot}`)
+      if (owed >= (now.rows + owed) * REINDEX_FRACTION) {
+        activity.set(key, { state: 'rebuilding indexes', since: Date.now() })
+        await reindex(conn, database, collection)
+      }
+      await conn.unsafe(
+        `INSERT INTO ${reclaimed} (collection, archived_at) VALUES ($1, $2)
+         ON CONFLICT (collection) DO UPDATE SET archived_at = EXCLUDED.archived_at`, [collection, newest])
     })
-    await sql.unsafe(
-      `INSERT INTO ${reclaimedTable(database)} (collection, archived_at) VALUES ($1, $2)
-       ON CONFLICT (collection) DO UPDATE SET archived_at = EXCLUDED.archived_at`, [collection, newest])
+  } catch (error) {
+    lastPass.set(key, Date.now() - PASS_EVERY_MS + RECLAIM_RETRY_MS)
+    throw error
   } finally {
     activity.delete(key)
   }
+  if (waiting) activity.set(key, { state: 'waiting for disk', since: Date.now(), disk: waiting })
 }
 
 /**
@@ -2023,10 +2086,11 @@ async function maintenance<T>(fn: (conn: postgres.ReservedSql<{}>) => Promise<T>
 /**
  * Rebuilds a collection's indexes after a pass took a large share of its rows. Deleted rows only
  * free their index entries for reuse; REINDEX CONCURRENTLY writes compact copies and returns the
- * space to the disk without blocking reads or writes.
+ * space to the disk without blocking reads or writes. Each index is a turn of its own, so a changed
+ * indexes.json waits for one rebuild and not for all of them.
  */
 async function reindex(conn: postgres.ReservedSql<{}>, database: string, collection: string) {
-  await dropHalfBuilt(conn, database, collection)
+  await indexTurn(database, collection, () => dropHalfBuilt(conn, database, collection))
   const indexes = await conn<{ name: string; bytes: string }[]>`
     SELECT c.relname AS name, pg_relation_size(c.oid) AS bytes
     FROM pg_index i
@@ -2039,15 +2103,19 @@ async function reindex(conn: postgres.ReservedSql<{}>, database: string, collect
   let after = 0
   for (const { name, bytes } of indexes) {
     const index = `${schemaName(database)}."${name}"`
-    try {
-      await conn.unsafe(`REINDEX INDEX CONCURRENTLY ${index}`)
-      const [row] = await conn<{ bytes: string }[]>`SELECT pg_relation_size(${index}::regclass) AS bytes`
-      before += Number(bytes)
-      after += Number(row.bytes)
-    } catch (error) {
-      console.error(`ezbase: rebuilding ${database}.${name} failed:`, error)
-      await dropHalfBuilt(conn, database, collection)
-    }
+    await indexTurn(database, collection, async () => {
+      const [{ dropped }] = await conn<{ dropped: boolean }[]>`SELECT to_regclass(${index}) IS NULL AS dropped`
+      if (dropped) return
+      try {
+        await conn.unsafe(`REINDEX INDEX CONCURRENTLY ${index}`)
+        const [row] = await conn<{ bytes: string }[]>`SELECT pg_relation_size(${index}::regclass) AS bytes`
+        before += Number(bytes)
+        after += Number(row.bytes)
+      } catch (error) {
+        console.error(`ezbase: rebuilding ${database}.${name} failed:`, error)
+        await dropHalfBuilt(conn, database, collection)
+      }
+    })
   }
   if (before) console.log(`ezbase: rebuilt ${database}.${collection} indexes: ${before} → ${after} bytes`)
 }
@@ -2123,7 +2191,9 @@ async function thaw(database: string, collection: string) {
 }
 
 async function tick() {
+  await stopFlushing()
   await refreshTotals()
+  for (const database of await coldDatabases()) await dropLeftovers(database)
   if (!present) return
   const now = Date.now()
   for (const key of [...totals.keys()]) {
@@ -2196,6 +2266,8 @@ export type ColdStatus = {
   cold: Totals
   conflicts: Conflicts
   state: Activity['state'] | null
+  /** What a shrink waiting for disk needs and what is free, in bytes. */
+  disk: Activity['disk'] | null
   lastPass: number | null
 }
 
@@ -2215,6 +2287,7 @@ export async function coldStatus(database: string, collection: string): Promise<
     cold: { ...cold },
     conflicts: { ...(conflicts.get(key) ?? { rows: 0, last: null }) },
     state: activity.get(key)?.state ?? null,
+    disk: activity.get(key)?.disk ?? null,
     lastPass: lastPass.get(key) ?? null,
   }
 }
