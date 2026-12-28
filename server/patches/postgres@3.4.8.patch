@@ -1,5 +1,5 @@
 diff --git a/src/index.js b/src/index.js
-index c7fba3dace20173f4cb13f3f138bb6d213b43683..2e131a5828567bf810183d2cb4cbbb00b13ef2d6 100644
+index c7fba3d..aa61d5d 100644
 --- a/src/index.js
 +++ b/src/index.js
 @@ -205,19 +205,22 @@ function Postgres(a, b) {
@@ -28,7 +28,17 @@ index c7fba3dace20173f4cb13f3f138bb6d213b43683..2e131a5828567bf810183d2cb4cbbb00
        c.reserved = null
        onopen(c)
      }
-@@ -336,9 +339,7 @@ function Postgres(a, b) {
+@@ -225,6 +228,9 @@ function Postgres(a, b) {
+     return sql
+ 
+     function handler(q) {
++      if (c.reserved !== held)
++        return q.reject(Errors.connection('CONNECTION_CLOSED', options))
++
+       c.queue === full
+         ? queue.push(q)
+         : c.execute(q) || move(c, full)
+@@ -336,9 +342,7 @@ function Postgres(a, b) {
      if (closed.length)
        return connect(closed.shift(), query)
  
@@ -39,7 +49,7 @@ index c7fba3dace20173f4cb13f3f138bb6d213b43683..2e131a5828567bf810183d2cb4cbbb00
    }
  
    function go(c, query) {
-@@ -402,20 +403,10 @@ function Postgres(a, b) {
+@@ -402,20 +406,10 @@ function Postgres(a, b) {
      if (queries.length === 0)
        return move(c, open)
  
@@ -64,7 +74,7 @@ index c7fba3dace20173f4cb13f3f138bb6d213b43683..2e131a5828567bf810183d2cb4cbbb00
    }
  
    function onclose(c, e) {
-@@ -423,7 +414,7 @@ function Postgres(a, b) {
+@@ -423,7 +417,7 @@ function Postgres(a, b) {
      c.reserved = null
      c.onclose && (c.onclose(e), c.onclose = null)
      options.onclose && options.onclose(c.id)
@@ -74,7 +84,7 @@ index c7fba3dace20173f4cb13f3f138bb6d213b43683..2e131a5828567bf810183d2cb4cbbb00
  }
  
 diff --git a/src/queue.js b/src/queue.js
-index c4ef97164f057db99dce1b9af3401dbb1af37e31..8fba891b879e8f5c7fdb03ea0590753663c824c3 100644
+index c4ef971..8fba891 100644
 --- a/src/queue.js
 +++ b/src/queue.js
 @@ -15,6 +15,7 @@ function Queue(initial = []) {

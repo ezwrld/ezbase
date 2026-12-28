@@ -64,6 +64,27 @@ async function whenFree(conn: Conn, statements: string[]) {
   while (await attempt(conn, statements)) await sleep(RETRY_MS)
 }
 
+/** Whether the setting below may be on. A process killed while it shrank a table left it on, so this starts as true. */
+let flushing = true
+
+/**
+ * While a shrink runs, every connection hands the pages it writes to the disk at once. Left to the
+ * system, hundreds of MB pile up and go out together, and every save waits a second or more. It
+ * slows big reads, so it is on for no longer than the shrink. A Postgres of someone else's may not
+ * let ezbase change it; a shrink works there too, with slower saves.
+ */
+async function setFlushing(on: boolean) {
+  if (!on && !flushing) return
+  const [{ allowed }] = await sql<{ allowed: boolean }[]>`SELECT has_parameter_privilege('backend_flush_after', 'ALTER SYSTEM') AS allowed`
+  if (allowed) {
+    flushing = true
+    await sql.unsafe(`ALTER SYSTEM ${on ? `SET backend_flush_after = '256kB'` : 'RESET backend_flush_after'}`)
+    await sql`SELECT pg_reload_conf()`
+  }
+  flushing = on
+}
+export const stopFlushing = () => setFlushing(false)
+
 /** Removes what a finished or interrupted shrink left. The trigger goes first: without its log table every save would fail. */
 export async function dropLeftovers(database: string) {
   const { copy, log, old, note } = namesIn(database)
@@ -152,6 +173,7 @@ export async function shrink(
   const t0 = Date.now()
   await dropLeftovers(database)
   try {
+    await setFlushing(true)
     const [before] = await conn.unsafe<{ bytes: string; target: number; options: string[] | null }[]>(
       `SELECT pg_total_relation_size(c.oid) AS bytes, a.attstattarget AS target, c.reloptions AS options
        FROM pg_class c JOIN pg_attribute a ON a.attrelid = c.oid AND a.attname = 'data' WHERE c.oid = '${hot}'::regclass`)
@@ -211,6 +233,7 @@ export async function shrink(
     }
   } finally {
     await conn.unsafe('SET client_min_messages = warning; DROP TABLE IF EXISTS pg_temp.ezbase_order').catch(() => {})
+    await stopFlushing()
     await dropLeftovers(database)
   }
 }

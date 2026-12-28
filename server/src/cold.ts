@@ -10,7 +10,7 @@ import { jsonPath, qualifiedTableName, schemaName, sql, validateCollectionName, 
 import { getDeclaredIndexes, indexTurn } from './indexes.js'
 import { isSubquery, parseSubquery, type SubqueryAccess, type WhereClause } from './query.js'
 import type { AppliedFilter } from './rules.js'
-import { dropLeftovers, shrink } from './shrink.js'
+import { dropLeftovers, shrink, stopFlushing } from './shrink.js'
 
 /**
  * Cold storage. /data/cold.json names collections whose old rows are packed into
@@ -2191,6 +2191,7 @@ async function thaw(database: string, collection: string) {
 }
 
 async function tick() {
+  await stopFlushing()
   await refreshTotals()
   for (const database of await coldDatabases()) await dropLeftovers(database)
   if (!present) return
